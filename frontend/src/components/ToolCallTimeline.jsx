@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 
 const TOOL_LABELS = {
-  knowledge_search: '查询办事资料',
+  knowledge_search: '检索知识库',
   ticket_list_query: '查询申请事项',
   ticket_detail_query: '查询申请详情',
   appointment_list_query: '查询预约记录',
@@ -170,7 +170,7 @@ function traceTitle(trace, tools = []) {
 
 function runningTraceTitle(tools) {
   const categories = toolCategories(tools);
-  if (categories.size === 1 && categories.has('knowledge')) return '正在查询办事资料';
+  if (categories.size === 1 && categories.has('knowledge')) return '正在检索知识库';
   if (categories.has('write')) return '正在处理业务操作';
   if (categories.size === 1 && categories.has('business')) return '正在查询业务信息';
   return '正在查询相关信息';

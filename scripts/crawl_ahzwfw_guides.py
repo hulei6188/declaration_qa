@@ -17,7 +17,7 @@ from urllib.parse import quote
 import requests
 from sqlalchemy import create_engine, text
 
-from gov_service_agent.core.config import get_settings
+from enterprise_kb_agent.core.config import get_settings
 
 
 BASE_URL = "https://www.ahzwfw.gov.cn"

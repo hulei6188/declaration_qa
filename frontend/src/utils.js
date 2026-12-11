@@ -10,38 +10,6 @@ export const DEFAULT_CONTEXT = {
   policyVersion: '2025',
 };
 
-export function latestCollectingDialogTask(messages) {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const task = messages[index]?.dialogTask;
-    if (!task || typeof task !== 'object' || Object.keys(task).length === 0) continue;
-    if (task.status === 'collecting' && task.schema?.steps?.length) return task;
-    // 最近的非空任务已经进入 ready/completed/cancelled 等后续状态时，
-    // 不得继续向前寻找并复活同一会话中的旧 collecting 表单。
-    return {};
-  }
-  return {};
-}
-
-export function retainSubmittedFormValues(task, submission) {
-  const values = submission?.values;
-  if (!values || typeof values !== 'object' || Array.isArray(values) || task?.status !== 'collecting') return task || {};
-  return {
-    ...task,
-    values: {
-      ...(task.values || {}),
-      ...values,
-    },
-  };
-}
-
-export function confirmationCompletesFormCollection(confirmation) {
-  if (confirmation?.form_ready_for_confirmation) return true;
-  return (confirmation?.actions || []).some((action) =>
-    ['application_submit', 'complaint_create'].includes(String(action?.tool_name || ''))
-  );
-}
-
-// ---- 格式化工具 ----
 export function escapeHtml(value) {
   return String(value ?? '')
     .replaceAll('&', '&amp;')
@@ -157,7 +125,7 @@ async function requestJson(url, options) {
 }
 
 // 聊天服务端事件流
-export function buildChatRequest(query, sessionId, ctx, queryImage, formSubmission) {
+export function buildChatRequest(query, sessionId, ctx, queryImage) {
   const payload = {
     query,
     user_id: Number(ctx.userId || 1),
@@ -167,7 +135,6 @@ export function buildChatRequest(query, sessionId, ctx, queryImage, formSubmissi
     session_id: sessionId,
   };
   if (ctx.bizType) payload.biz_type = ctx.bizType;
-  if (formSubmission?.values && typeof formSubmission.values === 'object') payload.form_submission = formSubmission;
   if (queryImage?.data_url) {
     payload.query_image = {
       filename: queryImage.filename || '',
@@ -182,14 +149,6 @@ export function buildChatRequest(query, sessionId, ctx, queryImage, formSubmissi
 
 export async function startChatStream(body) {
   return fetch(`${API_BASE}/api/declaration-qa/chat/stream`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-}
-
-export async function resumeHumanConfirmationStream(body) {
-  return fetch(`${API_BASE}/api/declaration-qa/chat/confirm/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -349,29 +308,6 @@ export async function* readSSE(stream) {
     catch { /* The server may already have closed the stream. */ }
     reader.releaseLock();
   }
-}
-
-export async function uploadApplicationMaterial(file, payload) {
-  const body = new FormData();
-  body.append('file', file);
-  body.append('session_id', payload.sessionId);
-  body.append('user_id', String(payload.userId || 1));
-  body.append('item_code', payload.itemCode || '');
-  body.append('field_name', payload.fieldName);
-  body.append('material_key', payload.materialKey);
-  const response = await fetch(`${API_BASE}/api/declaration-qa/application-materials/upload`, {
-    method: 'POST',
-    body,
-  });
-  if (!response.ok) {
-    let message = `HTTP ${response.status}`;
-    try {
-      const data = await response.json();
-      if (data?.detail) message = data.detail;
-    } catch { /* 保留 HTTP 状态 */ }
-    throw new Error(message);
-  }
-  return response.json();
 }
 
 export function createToolTrace(status = 'running') {

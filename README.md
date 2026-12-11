@@ -1,17 +1,13 @@
-# Gov Service Agent
+# 企业知识库助手
 
-面向政务服务场景的 Agentic RAG 系统。系统可以检索办事指南、材料规则和政策依据，也可以通过工具查询办件、预约、缴费、证照和送达状态，并在写操作前要求人工确认。
+面向互联网公司内部知识库的 Agentic RAG 服务。员工可以查询工程规范、制度流程、运维手册和业务口径，回答会附上检索来源。
 
 ## 核心能力
 
-- 单 Agent 工具调用与多轮对话
-- Milvus 向量检索 + Elasticsearch 关键词检索 + RRF 融合与重排
-- PDF、Office、Markdown、图片等知识入库与结构化切分
-- 预约、办件、缴费、回执、证照、送达等业务查询工具
-- 预约和取消操作的人机确认
-- PostgreSQL 会话、审计、Agent Run 和工具调用记录
-- Langfuse Trace、用户反馈、Ragas 和 Agent 回归评测
-- 失败样本回流、版本化数据集和发布门禁
+- Agent 使用 `knowledge_search` 拆分复合问题、按证据覆盖情况迭代检索，并引用当前轮证据。
+- Milvus 向量召回与 Elasticsearch 关键词召回经 RRF 融合和重排后返回。
+- 支持文档级 ACL、组织维度过滤，以及 PDF、Office、Markdown 和图片入库。
+- PostgreSQL 持久化会话和审计。Langfuse、Ragas 与版本化评测集记录检索和回答表现。
 
 ## 架构
 
@@ -19,8 +15,7 @@
 React Frontend
       |
 FastAPI + LangGraph Agent
-      |-- Knowledge Search --> Milvus + Elasticsearch + Reranker
-      |-- Business Tools  --> PostgreSQL business_* tables
+      |-- knowledge_search --> ACL + Milvus + Elasticsearch + Reranker
       |-- Memory          --> PostgreSQL Checkpointer / Store
       |-- Observability   --> Langfuse
       `-- Evaluation      --> Eval PostgreSQL + RQ Worker
@@ -56,7 +51,7 @@ cd frontend
 npm install
 cd ..
 
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
 在 `.env` 中至少配置模型、Embedding 和 Rerank 所需的 API Key。完整配置项及默认值见 [.env.example](.env.example)。
@@ -67,7 +62,7 @@ Copy-Item .env.example .env
 docker compose up -d postgres postgres-eval redis milvus elasticsearch
 ```
 
-首次运行时初始化主库和评测库：
+首次运行时初始化主库和评测库。
 
 ```powershell
 Get-Content .\sql\postgresql\declaration_qa_postgresql_all.sql -Raw |
@@ -77,23 +72,13 @@ Get-Content .\sql\postgresql\declaration_qa_postgresql_all.sql -Raw |
   docker compose exec -T postgres-eval psql -v ON_ERROR_STOP=1 -U agentbase -d agentbase_eval
 ```
 
-已经执行过此前迁移的主库，新增评测闭环时执行：
-
-```powershell
-Get-Content .\sql\postgresql\013_agent_evaluation.sql -Raw |
-  docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U agentbase -d agentbase
-
-Get-Content .\sql\postgresql\014_multiturn_form_filling.sql -Raw |
-  docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U agentbase -d agentbase
-```
-
 ### 3. 启动应用
 
 ```powershell
 .\restart-app.bat
 ```
 
-启动后可访问：
+启动后可访问这些本地服务。
 
 | 服务 | 地址 |
 | --- | --- |
@@ -102,7 +87,7 @@ Get-Content .\sql\postgresql\014_multiturn_form_filling.sql -Raw |
 | 健康检查 | <http://127.0.0.1:8010/api/declaration-qa/health> |
 | Langfuse（如已独立部署） | <http://127.0.0.1:3000> |
 
-也可以单独启动组件：
+也可以单独启动组件。
 
 ```powershell
 .\restart-app.bat api
@@ -125,7 +110,7 @@ GOV_SERVICE_AGENT_KEYWORD_BACKEND=elasticsearch
 GOV_SERVICE_AGENT_INDEX_QUEUE_BACKEND=rq
 
 GOV_SERVICE_AGENT_EVALUATION_ENABLED=true
-GOV_SERVICE_AGENT_EVAL_DATABASE_URL=postgresql+psycopg://eval_user:password@eval-db/gov_service_agent_eval
+GOV_SERVICE_AGENT_EVAL_DATABASE_URL=postgresql+psycopg://eval_user:password@eval-db/enterprise_kb_agent_eval
 GOV_SERVICE_AGENT_EVAL_QUEUE_BACKEND=rq
 GOV_SERVICE_AGENT_EVAL_PII_SALT=replace-with-a-long-random-secret
 GOV_SERVICE_AGENT_EVAL_JUDGE_ENABLED=true
@@ -161,23 +146,53 @@ Invoke-RestMethod -Method Post `
 
 MinerU 用于复杂 PDF 和 Office 文档解析，是可选组件；未启用时会按配置回退到本地解析器。
 
-## 多轮申报和投诉
+### 知识库访问控制
 
-`application_submit` 与 `complaint_create` 会把用户每轮明确提供的字段合并到会话中的 `dialog_task`。字段未齐时返回下一缺失字段；全部必填项通过服务端校验后才进入人工确认并正式写入。
-
-不同申报事项的字段配置保存在 PostgreSQL 表 `declaration_qa.business_item_form_schemas`，按 `item_code + region_code + version_no` 选择当前发布版本。`fields` 是 JSON 数组，每个字段支持：
+文档入库时可以在 `metadata` 中声明组织维度和访问范围。
 
 ```json
 {
-  "name": "contact_phone",
-  "label": "联系电话",
-  "type": "phone",
-  "required": true,
-  "aliases": ["手机号", "电话"]
+  "space": "稳定性保障",
+  "department": "tech/infra/sre",
+  "doc_type": "runbook",
+  "owner": "tech/infra/sre",
+  "tags": ["支付", "值班"],
+  "acl_tokens": ["group:oncall-payments", "dept:tech/infra/sre"]
 }
 ```
 
-新增事项时创建一条 `status='published'` 的 Schema 即可，无需为每个事项新增 Tool 类。修改字段时新增版本，不要直接覆盖已被在途会话引用的版本。
+`acl_tokens` 支持 `all`（全员）、`dept:<部门路径>`、`group:<用户组>` 和 `user:<user_id>`，未声明时默认全员可见。
+部门按路径逐级展开：授权给 `dept:tech` 的文档对 `tech/infra/sre` 的成员可见，反之不成立。
+
+在 `.env` 中开启文档权限并配置人员目录。
+
+```env
+GOV_SERVICE_AGENT_ACL_ENABLED=true
+GOV_SERVICE_AGENT_ACL_DIRECTORY_FILE=materials/curated/enterprise_kb/internet-company-v1/directory.json
+```
+
+- 启用 ACL 后 HTTP 问答与会话接口要求已认证的用户 ID。用签名 JWT，或由可信内部服务使用 API Key 和 `X-User-Id`。
+- 用户所属的部门和组来自 JWT 的 `departments`、`groups` 声明及人员目录，按并集授权。
+- 过滤条件在召回前下推到 Milvus（JSON 路径表达式）和 Elasticsearch（keyword 字段），检索缓存按访问主体隔离。
+- 请求体 `metadata_filter` 中的 `acl_tokens` 一律忽略；开启后也不接受请求方指定 `status` / `doc_status`。
+- 开启前必须先重建一次索引（`POST /knowledge/reindex`），让已入库片段带上 ACL token；未重建的旧片段在向量通道中不可见。
+- 文档级过滤的覆盖范围为问答召回。管理与附件接口的访问权限由各自的鉴权配置管理。
+
+### 企业知识库示例语料
+
+`materials/curated/enterprise_kb/internet-company-v1/` 是一套按典型互联网公司内部知识库构造的合成语料
+（23 篇，覆盖工程规范、稳定性、安全合规、数据口径、人事、财务、产品和 IT 支持，内容为虚构），
+附带人员目录 `directory.json`。`materials/evaluation/enterprise-kb-v1-curation.json` 是对应的 59 道题：
+47 道单文档题、4 道跨文档题、8 道越权题（无权限用户提问，受限文档不得出现在检索结果中）。
+
+服务启动后导入语料并生成绑定文档 ID 的评测数据集。
+
+```powershell
+python scripts/import_enterprise_kb.py --base-url http://127.0.0.1:8010
+python -m enterprise_kb_agent.application.evals.import_dataset materials/evaluation/enterprise-kb-v1.json
+```
+
+导入脚本在启用鉴权时可通过 `--api-key` 接收内部服务凭据。
 
 ## 评测
 
@@ -186,26 +201,13 @@ MinerU 用于复杂 PDF 和 Office 文档解析，是可选组件；未启用时
 - PostgreSQL 保存数据集、用例、运行结果、评分、候选失败样本和发布门禁
 - Langfuse 保存 Agent Trace，并接收 `eval.*` 和 `eval.case_passed` 分数
 
-内置数据集：
-
-| 文件 | 用途 | 用例数 |
-| --- | --- | ---: |
-| `agent-smoke-v1.json` | PR 冒烟 | 20 |
-| `agent-golden-v1.json` | Agent 回归 | 60 |
-| `database-retrieval-golden-v1.json` | 正文与DOC/DOCX/PDF/XLS/XLSX/图片附件检索回归 | 150 |
-| `full-regression-v1.json` | RAG + Agent 全量回归 | 260 |
-
-导入数据集：
-
-```powershell
-python -m gov_service_agent.application.evals.import_dataset `
-  materials/evaluation/agent-golden-v1.json
-```
+企业知识库问答使用 `enterprise-kb-v1.json`，由示例语料导入脚本生成。
+此前评测中保存的业务确认步骤会标记为 `unsupported_turn`。
 
 生产环境需启动独立评测 Worker：
 
 ```powershell
-python -m gov_service_agent.application.evals.worker
+python -m enterprise_kb_agent.application.evals.worker
 ```
 
 固定检索指标会在同一次运行中同时输出 `retrieval_recall_at_5`、
@@ -216,7 +218,7 @@ python -m gov_service_agent.application.evals.worker
 线上Trace采样必须使用独立调度进程，避免多个API Worker重复启动定时任务：
 
 ```powershell
-python -m gov_service_agent.application.evals.scheduler
+python -m enterprise_kb_agent.application.evals.scheduler
 ```
 
 调度器按稳定哈希抽样生产审计Trace，并无条件保留差评、工具错误、失败和高延迟样本；
@@ -255,7 +257,6 @@ GitHub Actions 中配置 `EVAL_BASE_URL`、数据集 ID、基线 Run ID 和 `EVA
 | 功能 | 接口 |
 | --- | --- |
 | 流式问答 | `POST /chat/stream` |
-| 人工确认 | `POST /chat/confirm/stream` |
 | 会话 | `GET /sessions` |
 | Agent Run | `GET /agent-runs/{run_id}` |
 | 文档上传 | `POST /knowledge/documents`、`POST /knowledge/upload` |
@@ -264,16 +265,6 @@ GitHub Actions 中配置 `EVAL_BASE_URL`、数据集 ID、基线 Run ID 和 `EVA
 | 启动评测 | `POST /evaluation/datasets/{id}/runs` |
 | 失败样本池 | `GET /evaluation/candidates` |
 | 用户反馈 | `POST /feedback` |
-| 用户转人工 | `POST /human-service/tickets` |
-| 坐席工单 | `GET/POST /human-service/tickets` |
-
-### 智能转人工与坐席辅助
-
-拒答或无法完成业务查询时，聊天界面会提供“联系人工”动作。用户确认后，系统创建人工服务
-工单，并从审计记录提取脱敏上下文：用户问题、识别意图、路由、事项/业务快照、已填表单字段、
-检索证据和最近工具结果。坐席工作台可查看待处理工单、接入工单、追加人工回复、切换等待用户/已解决
-状态。生产环境需执行 `sql/postgresql/017_human_service.sql`，实时消息推送和外部客服系统分配可在此工单
-边界上继续对接。
 
 ## 项目结构
 
@@ -281,16 +272,16 @@ GitHub Actions 中配置 `EVAL_BASE_URL`、数据集 ID、基线 Run ID 和 `EVA
 frontend/                         React 前端
 materials/                        知识材料与评测数据集
 sql/postgresql/                   PostgreSQL 建库和迁移脚本
-src/gov_service_agent/api/           FastAPI 接口
-src/gov_service_agent/application/   Agent 工作流、工具和评测执行器
-src/gov_service_agent/rag/           检索、解析、切分和模型适配
-src/gov_service_agent/memory/        会话与长期记忆
-src/gov_service_agent/observability/ Langfuse 与性能观测
-src/gov_service_agent/storage/       PostgreSQL 仓储
+src/enterprise_kb_agent/api/           FastAPI 接口
+src/enterprise_kb_agent/application/   Agent 工作流、工具和评测执行器
+src/enterprise_kb_agent/rag/           检索、解析、切分和模型适配
+src/enterprise_kb_agent/memory/        会话与长期记忆
+src/enterprise_kb_agent/observability/ Langfuse 与性能观测
+src/enterprise_kb_agent/storage/       PostgreSQL 仓储
 tests/                            自动化测试
 ```
 
-Python 包名为 `gov_service_agent`，环境变量统一使用 `GOV_SERVICE_AGENT_*`。为兼容生产数据和现有调用方，PostgreSQL schema 及 API 前缀仍保留 `declaration_qa`。
+Python 包名为 `enterprise_kb_agent`，发行包为 `enterprise-kb-agent`。部署使用 `GOV_SERVICE_AGENT_*` 环境变量、`declaration_qa` 数据库 schema 和 `/api/declaration-qa` HTTP 前缀。
 
 ## 开发验证
 
@@ -307,7 +298,7 @@ npm run build
 - 后端相关测试通过
 - 前端构建和浏览器交互正常
 - 数据库迁移可重复执行
-- 写操作经过人工确认
+- 健康检查中的 `registered_tools` 只包含 `knowledge_search`
 
 ## License
 

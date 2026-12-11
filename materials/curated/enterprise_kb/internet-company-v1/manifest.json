@@ -1,0 +1,29 @@
+{
+  "corpus": "enterprise-kb-internet-company-v1",
+  "description": "按典型互联网公司内部知识库构造的合成语料：工程规范、稳定性、安全合规、数据口径、人事、财务、产品和 IT 支持。内容为虚构，不对应任何真实公司。",
+  "documents": [
+    {"file": "eng-release-process.md", "title": "服务端发布流程规范", "space": "工程效能", "department": "tech", "doc_type": "spec", "owner": "tech/infra/sre", "tags": ["发布", "灰度", "回滚"], "acl_tokens": ["all"], "effective_start_time": "2026-03-01"},
+    {"file": "eng-mobile-release.md", "title": "移动端发版流程", "space": "工程效能", "department": "tech/mobile", "doc_type": "spec", "owner": "tech/mobile", "tags": ["发版", "灰度", "热修复"], "acl_tokens": ["dept:tech"], "effective_start_time": "2026-04-15"},
+    {"file": "eng-code-review.md", "title": "代码评审规范", "space": "工程效能", "department": "tech", "doc_type": "spec", "owner": "tech/backend", "tags": ["代码评审", "合并请求"], "acl_tokens": ["all"], "effective_start_time": "2026-01-10"},
+    {"file": "eng-incident-management.md", "title": "线上故障分级与应急响应", "space": "稳定性保障", "department": "tech/infra/sre", "doc_type": "policy", "owner": "tech/infra/sre", "tags": ["故障", "应急", "复盘"], "acl_tokens": ["all"], "effective_start_time": "2026-02-01"},
+    {"file": "sre-payment-gateway-runbook.md", "title": "支付网关故障处理 Runbook", "space": "稳定性保障", "department": "tech/infra/sre", "doc_type": "runbook", "owner": "tech/infra/sre", "tags": ["支付", "值班", "告警"], "acl_tokens": ["group:oncall-payments", "dept:tech/infra/sre"], "effective_start_time": "2026-06-01"},
+    {"file": "sre-database-change.md", "title": "数据库变更规范", "space": "稳定性保障", "department": "tech/infra", "doc_type": "spec", "owner": "tech/infra", "tags": ["数据库", "DDL", "变更"], "acl_tokens": ["dept:tech"], "effective_start_time": "2026-03-20"},
+    {"file": "infra-api-gateway-ratelimit.md", "title": "API 网关限流配置说明", "space": "稳定性保障", "department": "tech/infra", "doc_type": "guide", "owner": "tech/infra", "tags": ["网关", "限流", "配额"], "acl_tokens": ["dept:tech/infra"], "effective_start_time": "2026-05-12"},
+    {"file": "postmortem-order-outage-202609.md", "title": "订单服务故障复盘（2026-09-18）", "space": "稳定性保障", "department": "tech/backend/order", "doc_type": "postmortem", "owner": "tech/backend/order", "tags": ["复盘", "订单", "慢查询"], "acl_tokens": ["dept:tech"], "effective_start_time": "2026-09-23"},
+    {"file": "sec-data-classification.md", "title": "数据分级与访问规范", "space": "安全合规", "department": "security", "doc_type": "policy", "owner": "security", "tags": ["数据分级", "数据安全"], "acl_tokens": ["all"], "effective_start_time": "2026-01-01"},
+    {"file": "sec-access-request.md", "title": "账号与权限申请流程", "space": "安全合规", "department": "security", "doc_type": "guide", "owner": "security", "tags": ["权限", "账号", "审计"], "acl_tokens": ["all"], "effective_start_time": "2026-01-01"},
+    {"file": "data-metrics-dictionary.md", "title": "核心指标口径", "space": "数据", "department": "data", "doc_type": "spec", "owner": "data/analytics", "tags": ["指标", "DAU", "GMV", "留存"], "acl_tokens": ["dept:tech", "dept:product", "dept:data"], "effective_start_time": "2026-02-15"},
+    {"file": "hr-leave-policy.md", "title": "休假管理制度", "space": "人力资源", "department": "hr", "doc_type": "policy", "owner": "hr", "tags": ["年假", "病假", "请假"], "acl_tokens": ["all"], "effective_start_time": "2026-01-01"},
+    {"file": "hr-performance-review.md", "title": "绩效考核制度", "space": "人力资源", "department": "hr", "doc_type": "policy", "owner": "hr", "tags": ["绩效", "考核", "申诉"], "acl_tokens": ["all"], "effective_start_time": "2026-01-01"},
+    {"file": "hr-compensation-bands.md", "title": "职级与薪酬带宽", "space": "人力资源", "department": "hr", "doc_type": "policy", "owner": "hr", "tags": ["薪酬", "职级", "调薪"], "acl_tokens": ["dept:hr"], "effective_start_time": "2026-04-01"},
+    {"file": "hr-onboarding-guide.md", "title": "新员工入职指引", "space": "人力资源", "department": "hr", "doc_type": "guide", "owner": "hr", "tags": ["入职", "试用期"], "acl_tokens": ["all"], "effective_start_time": "2026-01-01"},
+    {"file": "hr-promotion-review.md", "title": "晋升评审流程", "space": "人力资源", "department": "hr", "doc_type": "policy", "owner": "hr", "tags": ["晋升", "评审"], "acl_tokens": ["group:managers", "dept:hr"], "effective_start_time": "2026-03-01"},
+    {"file": "fin-travel-expense.md", "title": "差旅报销制度", "space": "财务", "department": "finance", "doc_type": "policy", "owner": "finance", "tags": ["差旅", "报销", "住宿"], "acl_tokens": ["all"], "effective_start_time": "2026-01-01"},
+    {"file": "fin-team-building-budget.md", "title": "团建经费使用规范", "space": "财务", "department": "finance", "doc_type": "policy", "owner": "finance", "tags": ["团建", "经费", "报销"], "acl_tokens": ["all"], "effective_start_time": "2026-01-01"},
+    {"file": "fin-procurement-payment.md", "title": "采购与供应商付款流程", "space": "财务", "department": "finance", "doc_type": "policy", "owner": "finance", "tags": ["采购", "供应商", "付款"], "acl_tokens": ["dept:finance", "group:managers"], "effective_start_time": "2026-02-01"},
+    {"file": "prd-membership-v3.md", "title": "会员体系 3.0 产品需求文档", "space": "产品", "department": "product/membership", "doc_type": "prd", "owner": "product/membership", "tags": ["会员", "PRD", "付费会员"], "acl_tokens": ["dept:product", "dept:tech"], "effective_start_time": "2026-11-01"},
+    {"file": "product-ab-testing.md", "title": "A/B 实验规范", "space": "产品", "department": "product", "doc_type": "spec", "owner": "data/analytics", "tags": ["实验", "AB", "显著性"], "acl_tokens": ["dept:product", "dept:tech", "dept:data"], "effective_start_time": "2026-05-01"},
+    {"file": "it-vpn-network-guide.md", "title": "VPN 与办公网络接入指南", "space": "IT 支持", "department": "it", "doc_type": "guide", "owner": "it", "tags": ["VPN", "网络", "令牌"], "acl_tokens": ["all"], "effective_start_time": "2026-01-01"},
+    {"file": "it-device-policy.md", "title": "办公设备领用与归还", "space": "IT 支持", "department": "it", "doc_type": "policy", "owner": "it", "tags": ["设备", "电脑", "归还"], "acl_tokens": ["all"], "effective_start_time": "2026-01-01"}
+  ]
+}
