@@ -1,0 +1,14 @@
+{
+  "description": "合成的人员目录：user_id 到部门路径和用户组的映射，供 GOV_SERVICE_AGENT_ACL_DIRECTORY_FILE 使用。",
+  "users": {
+    "1001": {"role": "SRE 工程师（支付值班）", "departments": ["tech/infra/sre"], "groups": ["oncall-payments"]},
+    "1002": {"role": "后端工程师（订单）", "departments": ["tech/backend/order"], "groups": []},
+    "1003": {"role": "移动端工程师", "departments": ["tech/mobile"], "groups": []},
+    "2001": {"role": "HRBP", "departments": ["hr"], "groups": ["hrbp"]},
+    "3001": {"role": "产品经理（会员）", "departments": ["product/membership"], "groups": []},
+    "3002": {"role": "数据分析师", "departments": ["data/analytics"], "groups": []},
+    "4001": {"role": "财务专员", "departments": ["finance"], "groups": []},
+    "5001": {"role": "后端技术经理", "departments": ["tech/backend"], "groups": ["managers"]},
+    "6001": {"role": "市场专员", "departments": ["marketing"], "groups": []}
+  }
+}

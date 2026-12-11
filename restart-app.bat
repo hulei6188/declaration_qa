@@ -32,8 +32,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$processes = @(Get-CimInstance Win32_Process);" ^
   "$roots = @($processes | Where-Object {" ^
   "  ($_.Name -eq 'cmd.exe' -and $_.CommandLine -match 'restart-app\.bat.? (api|mineru|worker|eval-worker|eval-scheduler|frontend)') -or" ^
-  "  ($_.Name -match '^python(.exe)?$' -and $_.CommandLine -match 'gov_service_agent\.api\.server\.app:app|-m gov_service_agent\.indexing\.worker|-m gov_service_agent\.application\.evals\.(worker|scheduler)|-m mineru\.cli\.fast_api') -or" ^
-  "  ($_.Name -eq 'node.exe' -and $_.CommandLine -match '(declaration-qa|gov-service-agent)[\\/]frontend.*vite')" ^
+  "  ($_.Name -match '^python(.exe)?$' -and $_.CommandLine -match '(?:enterprise_kb_agent|gov_service_agent)\.api\.server\.app:app|-m (?:enterprise_kb_agent|gov_service_agent)\.indexing\.worker|-m (?:enterprise_kb_agent|gov_service_agent)\.application\.evals\.(worker|scheduler)|-m mineru\.cli\.fast_api') -or" ^
+  "  ($_.Name -eq 'node.exe' -and $_.CommandLine -match '(declaration-qa|enterprise-kb-agent|gov-service-agent)[\\/]frontend.*vite')" ^
   "});" ^
   "$queue = @($roots | ForEach-Object { [int]$_.ProcessId });" ^
   "$targets = @{};" ^
@@ -94,7 +94,7 @@ if not exist ".env" (
 
 netstat -ano | findstr /R /C:":8010 .*LISTENING" >nul
 if errorlevel 1 (
-    start "Gov Service Agent API" cmd /k call "%~f0" api
+    start "Enterprise Knowledge Agent API" cmd /k call "%~f0" api
 ) else (
     echo API is already listening on port 8010.
 )
@@ -106,18 +106,18 @@ if errorlevel 1 (
     echo MinerU API is already listening on port 8011.
 )
 
-powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^python(.exe)?$' -and $_.CommandLine -match '-m gov_service_agent.indexing.worker' }; if ($p) { exit 0 } else { exit 1 }" >nul 2>nul
+powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^python(.exe)?$' -and $_.CommandLine -match '-m enterprise_kb_agent.indexing.worker' }; if ($p) { exit 0 } else { exit 1 }" >nul 2>nul
 if errorlevel 1 (
-    start "Gov Service Agent Worker" cmd /k call "%~f0" worker
+    start "Enterprise Knowledge Agent Worker" cmd /k call "%~f0" worker
 ) else (
     echo Index worker is already running.
 )
 
 findstr /I /X "GOV_SERVICE_AGENT_ONLINE_EVAL_ENABLED=true" .env >nul 2>nul
 if not errorlevel 1 (
-    powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^python(.exe)?$' -and $_.CommandLine -match '-m gov_service_agent.application.evals.scheduler' }; if ($p) { exit 0 } else { exit 1 }" >nul 2>nul
+    powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^python(.exe)?$' -and $_.CommandLine -match '-m enterprise_kb_agent.application.evals.scheduler' }; if ($p) { exit 0 } else { exit 1 }" >nul 2>nul
     if errorlevel 1 (
-        start "Gov Service Agent Online Evaluation Scheduler" cmd /k call "%~f0" eval-scheduler
+        start "Enterprise Knowledge Agent Online Evaluation Scheduler" cmd /k call "%~f0" eval-scheduler
     ) else (
         echo Online evaluation scheduler is already running.
     )
@@ -125,9 +125,9 @@ if not errorlevel 1 (
 
 findstr /I /X "GOV_SERVICE_AGENT_EVAL_QUEUE_BACKEND=rq" .env >nul 2>nul
 if not errorlevel 1 (
-    powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^python(.exe)?$' -and $_.CommandLine -match '-m gov_service_agent.application.evals.worker' }; if ($p) { exit 0 } else { exit 1 }" >nul 2>nul
+    powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^python(.exe)?$' -and $_.CommandLine -match '-m enterprise_kb_agent.application.evals.worker' }; if ($p) { exit 0 } else { exit 1 }" >nul 2>nul
     if errorlevel 1 (
-        start "Gov Service Agent Evaluation Worker" cmd /k call "%~f0" eval-worker
+        start "Enterprise Knowledge Agent Evaluation Worker" cmd /k call "%~f0" eval-worker
     ) else (
         echo Evaluation worker is already running.
     )
@@ -142,7 +142,7 @@ if not exist "frontend\node_modules" (
 
 netstat -ano | findstr /R /C:":5173 .*LISTENING" >nul
 if errorlevel 1 (
-    start "Gov Service Agent Frontend" cmd /k call "%~f0" frontend
+    start "Enterprise Knowledge Agent Frontend" cmd /k call "%~f0" frontend
 ) else (
     echo Frontend is already listening on port 5173.
 )
@@ -176,9 +176,9 @@ start "" "http://127.0.0.1:5173"
 exit /b 0
 
 :run_api
-title Gov Service Agent API
+title Enterprise Knowledge Agent API
 echo Starting API with conda environment "%CONDA_ENV%" at http://127.0.0.1:8010 ...
-"%PYTHON_EXE%" -m uvicorn gov_service_agent.api.server.app:app --app-dir src --host 127.0.0.1 --port 8010 --reload
+"%PYTHON_EXE%" -m uvicorn enterprise_kb_agent.api.server.app:app --app-dir src --host 127.0.0.1 --port 8010 --reload
 exit /b %errorlevel%
 
 :run_mineru
@@ -188,29 +188,29 @@ echo Starting MinerU API with conda environment "%CONDA_ENV%" at http://127.0.0.
 exit /b %errorlevel%
 
 :run_worker
-title Gov Service Agent Worker
+title Enterprise Knowledge Agent Worker
 set "PYTHONPATH=%PROJECT_ROOT%src"
 echo Starting RQ index worker with conda environment "%CONDA_ENV%" ...
-"%PYTHON_EXE%" -m gov_service_agent.indexing.worker
+"%PYTHON_EXE%" -m enterprise_kb_agent.indexing.worker
 exit /b %errorlevel%
 
 :run_frontend
-title Gov Service Agent Frontend
+title Enterprise Knowledge Agent Frontend
 cd /d "%PROJECT_ROOT%frontend"
 echo Starting frontend at http://127.0.0.1:5173 ...
 call npm run dev
 exit /b %errorlevel%
 
 :run_eval_worker
-title Gov Service Agent Evaluation Worker
+title Enterprise Knowledge Agent Evaluation Worker
 set "PYTHONPATH=%PROJECT_ROOT%src"
 echo Starting RQ evaluation worker with conda environment "%CONDA_ENV%" ...
-"%PYTHON_EXE%" -m gov_service_agent.application.evals.worker
+"%PYTHON_EXE%" -m enterprise_kb_agent.application.evals.worker
 exit /b %errorlevel%
 
 :run_eval_scheduler
-title Gov Service Agent Online Evaluation Scheduler
+title Enterprise Knowledge Agent Online Evaluation Scheduler
 set "PYTHONPATH=%PROJECT_ROOT%src"
 echo Starting APScheduler online evaluation process with conda environment "%CONDA_ENV%" ...
-"%PYTHON_EXE%" -m gov_service_agent.application.evals.scheduler
+"%PYTHON_EXE%" -m enterprise_kb_agent.application.evals.scheduler
 exit /b %errorlevel%

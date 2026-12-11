@@ -1,0 +1,504 @@
+"""企业知识库 Agent 的 LangGraph 工作流编排入口。"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Any
+from uuid import uuid4
+
+from langgraph.graph import END, START, StateGraph
+
+from enterprise_kb_agent.api.schemas import ChatRequest, ChatResponse
+from enterprise_kb_agent.application.agent import ToolCallingAgent
+from enterprise_kb_agent.application.helpers.retrieval_sources import select_answer_sources
+from enterprise_kb_agent.application.helpers.streaming import (
+    STREAM_TOKEN_DELAY_SECONDS,
+    STREAM_TOKEN_SIZE,
+    done_event,
+    graph_stream_part,
+    normalize_stream_event,
+    should_emit_sources,
+    token_events,
+)
+from enterprise_kb_agent.application.nodes import ApplicationNodes
+from enterprise_kb_agent.application.routing import IntentRouter, StructuredIntentRouter
+from enterprise_kb_agent.application.state import GovServiceAgentState
+from enterprise_kb_agent.application.tools import KnowledgeSearchTool, ToolRegistry
+from enterprise_kb_agent.memory import LangGraphMemoryRuntime, build_memory_resources
+from enterprise_kb_agent.observability.langfuse import create_trace_id, observation, safe_value
+from enterprise_kb_agent.observability.performance import performance_request
+from enterprise_kb_agent.rag.access import AccessPrincipal, PrincipalDirectory, merge_principals
+from enterprise_kb_agent.rag.model_providers.embeddings.hash_embedding_provider import HashEmbeddingProvider
+from enterprise_kb_agent.rag.engine.base import RAGEngine
+from enterprise_kb_agent.rag.engine.seed import build_seed_rag_engine
+from enterprise_kb_agent.storage.audit import InMemoryAuditStore
+
+
+__all__ = [
+    "STREAM_TOKEN_DELAY_SECONDS",
+    "STREAM_TOKEN_SIZE",
+    "GovServiceAgentWorkflow",
+    "select_answer_sources",
+    "token_events",
+]
+
+
+class GovServiceAgentWorkflow(ApplicationNodes):
+    """企业知识库 Agent 的图工作流编排器。"""
+    def __init__(
+        self,
+        *,
+        rag_engine: RAGEngine | None = None,
+        audit_store: InMemoryAuditStore | None = None,
+        agent_model: Any | None = None,
+        agent_multimodal_model: Any | None = None,
+        agent: Any | None = None,
+        intent_router: IntentRouter | None = None,
+        agent_planner: Any | None = None,
+        agent_multimodal_enabled: bool = False,
+        agent_allowed_image_dirs: list[str] | None = None,
+        agent_max_evidence_images: int = 3,
+        agent_min_image_score: float = 0.7,
+        agent_max_image_bytes: int = 10 * 1024 * 1024,
+        agent_max_iterations: int = 4,
+        query_image_ocr_client: Any | None = None,
+        query_image_ocr_max_chars: int = 4000,
+        memory_runtime: LangGraphMemoryRuntime | None = None,
+        max_retrieval_workers: int = 4,
+        min_sources_per_query: int = 2,
+        max_accumulated_sources: int = 48,
+        acl_enabled: bool = False,
+        principal_directory: PrincipalDirectory | None = None,
+    ) -> None:
+        """初始化企业知识库问答工作流。"""
+        self.acl_enabled = bool(acl_enabled)
+        self.principal_directory = principal_directory
+        self.rag_engine = rag_engine or build_seed_rag_engine()
+        self.audit_store = audit_store or InMemoryAuditStore()
+        if agent is not None and agent_planner is not None:
+            raise ValueError("agent and legacy agent_planner cannot both be provided")
+        self.agent = agent or agent_planner or ToolCallingAgent(
+            agent_model,
+            multimodal_model=agent_multimodal_model,
+            multimodal_enabled=agent_multimodal_enabled,
+            allowed_image_dirs=agent_allowed_image_dirs,
+            max_evidence_images=agent_max_evidence_images,
+            min_image_score=agent_min_image_score,
+            max_image_bytes=agent_max_image_bytes,
+        )
+        self.intent_router = intent_router or StructuredIntentRouter(
+            getattr(self.agent, "model", None) or agent_model
+        )
+        self.agent_max_iterations = max(1, int(agent_max_iterations or 4))
+        self.query_image_ocr_client = query_image_ocr_client
+        self.query_image_ocr_max_chars = max(1, int(query_image_ocr_max_chars or 4000))
+        self.memory_runtime = memory_runtime or LangGraphMemoryRuntime(
+            resources=build_memory_resources(
+                database_url=None,
+                embedding_provider=HashEmbeddingProvider(),
+            ),
+            model=getattr(self.agent, "model", agent_model),
+            summary_max_tokens=72000,
+            summary_trigger_tokens=48000,
+            summary_output_tokens=5000,
+            long_term_top_k=5,
+            background_workers=1,
+        )
+        self.max_retrieval_workers = max(1, int(max_retrieval_workers))
+        self.min_sources_per_query = max(0, int(min_sources_per_query or 0))
+        self.max_accumulated_sources = max(1, int(max_accumulated_sources or 48))
+        self.tool_registry = ToolRegistry()
+        self.tool_registry.register(KnowledgeSearchTool(self.execute_knowledge_search))
+        self.graph = self._build_graph()
+
+    def invoke(self, request: ChatRequest, *, principal: AccessPrincipal | None = None) -> ChatResponse:
+        """同步执行问答工作流并返回最终响应。"""
+        initial_state = self._initial_state(request, principal=principal)
+        config = self._graph_config(
+            user_id=int(initial_state["user_id"]),
+            session_id=str(initial_state["session_id"]),
+        )
+        with performance_request(
+            "workflow.invoke",
+            session_id=str(initial_state.get("session_id") or ""),
+            trace_id=str(initial_state.get("langfuse_trace_id") or ""),
+            user_id=int(initial_state.get("user_id") or 0),
+        ), observation(
+            "workflow.invoke",
+            input=chat_trace_input(request),
+            metadata=chat_trace_metadata(initial_state),
+            trace_id=str(initial_state.get("langfuse_trace_id") or ""),
+            user_id=str(initial_state.get("user_id") or ""),
+            session_id=str(initial_state.get("session_id") or ""),
+            tags=["enterprise-kb-agent", "chat"],
+            trace_name="enterprise_kb_agent.chat",
+        ) as span:
+            graph_state = self.graph.invoke(initial_state, config=config)
+            final_state = {**initial_state, **dict(graph_state or {})}
+            span.update(output=chat_trace_output(final_state), metadata=chat_trace_metadata(final_state))
+            span.set_trace_io(input=chat_trace_input(request), output=chat_trace_output(final_state))
+        return ChatResponse(
+            session_id=str(final_state["session_id"]),
+            audit_id=str(final_state.get("audit_id") or ""),
+            run_id=str(final_state.get("audit_id") or ""),
+            intent=str(final_state.get("intent") or "unknown"),
+            route=str(final_state.get("route") or ""),
+            sub_intent=str(final_state.get("sub_intent") or ""),
+            route_decision=final_state.get("route_decision") or {},
+            retrieval_chain=str(final_state.get("retrieval_chain") or ""),
+            answer=str(final_state.get("answer") or ""),
+            refused=bool(final_state.get("refused")),
+            refuse_reason=final_state.get("refuse_reason"),
+            sources=final_state.get("retrieved_sources") or [],
+            business_snapshot=final_state.get("business_snapshot") or {},
+            rag_status=final_state.get("rag_status") or {},
+            answer_mode=str(final_state.get("answer_mode") or ""),
+            agent_plan=final_state.get("agent_plan") or {},
+            agent_query_plan=final_state.get("agent_query_plan") or {},
+            tool_results=final_state.get("tool_results") or [],
+            suggested_actions=final_state.get("suggested_actions") or [],
+            events=final_state.get("events") or [],
+        )
+
+    def stream(
+        self,
+        request: ChatRequest,
+        *,
+        principal: AccessPrincipal | None = None,
+    ) -> Iterable[dict[str, Any]]:
+        """通过 LangGraph 流式执行问答工作流并产出 SSE 事件。"""
+        state: GovServiceAgentState = self._initial_state(request, principal=principal)
+        with performance_request(
+            "workflow.stream",
+            session_id=str(state.get("session_id") or ""),
+            trace_id=str(state.get("langfuse_trace_id") or ""),
+            user_id=int(state.get("user_id") or 0),
+        ), observation(
+            "workflow.stream",
+            input=chat_trace_input(request),
+            metadata=chat_trace_metadata(state),
+            trace_id=str(state.get("langfuse_trace_id") or ""),
+            user_id=str(state.get("user_id") or ""),
+            session_id=str(state.get("session_id") or ""),
+            tags=["enterprise-kb-agent", "chat", "stream"],
+            trace_name="enterprise_kb_agent.chat.stream",
+        ) as span:
+            yield {"event": "run_started", "data": {"session_id": state["session_id"]}}
+
+            config = self._graph_config(
+                user_id=int(state["user_id"]),
+                session_id=str(state["session_id"]),
+                stream=True,
+            )
+            yield from self._stream_graph_events(state, config=config)
+
+            span.update(output=chat_trace_output(state), metadata=chat_trace_metadata(state))
+            span.set_trace_io(input=chat_trace_input(request), output=chat_trace_output(state))
+            yield done_event(state)
+
+    def _stream_graph_events(
+        self,
+        state: GovServiceAgentState,
+        *,
+        config: dict[str, Any],
+    ) -> Iterable[dict[str, Any]]:
+        """转发问答工作流的自定义流和节点事件。"""
+        emitted_event_count = 0
+        streamed_answer = False
+        for chunk in self.graph.stream(state, config=config, stream_mode=["updates", "custom"]):
+            mode, payload = graph_stream_part(chunk)
+            if mode == "custom":
+                event = normalize_stream_event(payload)
+                if event:
+                    if event["event"] == "token":
+                        streamed_answer = True
+                    yield event
+                continue
+            if mode != "updates" or not isinstance(payload, dict):
+                continue
+            for node_name, node_state in payload.items():
+                if not isinstance(node_state, dict):
+                    continue
+                state.update(node_state)
+                events = state.get("events") or []
+                for event in events[emitted_event_count:]:
+                    yield {"event": event.get("event") or node_name, "data": event.get("data") or {}}
+                emitted_event_count = len(events)
+                if should_emit_sources(node_name, state):
+                    yield {"event": "sources", "data": {"items": state.get("retrieved_sources") or []}}
+                if node_name == "refuse_or_human":
+                    yield from token_events(str(state.get("answer") or ""))
+                elif node_name == "commit_agent_answer" and not streamed_answer:
+                    yield from token_events(str(state.get("answer") or ""))
+
+    def _initial_state(
+        self,
+        request: ChatRequest,
+        *,
+        principal: AccessPrincipal | None = None,
+    ) -> GovServiceAgentState:
+        """根据请求构造工作流初始状态。"""
+        session_id = request.session_id or uuid4().hex
+        checkpoint_state = self._checkpoint_state(
+            user_id=int(request.user_id),
+            session_id=session_id,
+        )
+        return {
+            "user_id": request.user_id,
+            "access_tokens": self._access_tokens(int(request.user_id), principal),
+            "session_id": session_id,
+            "query": request.query,
+            "normalized_query": "",
+            "query_image": request.query_image.model_dump(exclude={"data_url"}) if request.query_image else None,
+            "query_image_ocr_text": "",
+            "query_image_ocr_status": {},
+            "long_term_context": {},
+            "memory_context": dict(checkpoint_state.get("memory_context") or {}),
+            "conversation_memory": dict(checkpoint_state.get("conversation_memory") or {}),
+            "working_memory": {},
+            "dialog_task": {},
+            "workflow_gate": {},
+            "routing_clarification_required": False,
+            "agent_tool_scope": [],
+            "agent_iteration": 0,
+            "agent_next": "",
+            "agent_plan": {},
+            "agent_query_plan": {},
+            "agent_pending_tool_calls": [],
+            "human_confirmation": {},
+            "agent_call_signatures": [],
+            "agent_messages": list(checkpoint_state.get("agent_messages") or []),
+            "agent_input_messages": [],
+            "answer_mode": "",
+            "agent_final_answer": "",
+            "agent_final_prompt": "",
+            "agent_answer_provider": "",
+            "agent_final_model": "",
+            "agent_final_token_usage": {},
+            "agent_final_latency_ms": None,
+            "frozen_knowledge_query": "",
+            "agent_selected_item_code": "",
+            "agent_selected_application_id": None,
+            "tool_results": [],
+            "region_code": request.region_code,
+            "app_version": request.app_version,
+            "policy_version": request.policy_version,
+            "biz_type": request.biz_type,
+            "request_biz_type": request.biz_type,
+            "metadata_filter": request.metadata_filter,
+            "intent": "unknown",
+            "sub_intent": "",
+            "route": "",
+            "route_decision": {},
+            "retrieval_plan": {},
+            "retrieval_chain": "",
+            "retrieval_query": "",
+            "rag_query": "",
+            "retrieval_queries": [],
+            "business_snapshot": None,
+            "retrieval_filter": {},
+            "retrieved_sources": [],
+            "rag_status": {},
+            "evidence_registry": {"knowledge": [], "business": []},
+            "active_evidence_registry": {"knowledge": [], "business": []},
+            "refuse_reason": None,
+            "answer": "",
+            "refused": False,
+            "suggested_actions": [],
+            "events": [],
+            "audit_payload": {},
+            "langfuse_trace_id": create_trace_id(f"{session_id}:{request.query}"),
+        }
+
+    def _access_tokens(self, user_id: int, principal: AccessPrincipal | None) -> list[str]:
+        """把已认证用户展开为 ACL token：合并令牌声明与目录查询结果。
+
+        user_id 始终取请求中已由认证层覆盖的值，调用方传入的主体只贡献部门和用户组。
+        每次请求重新计算，权限变更在下一次请求即生效，不沿用检查点里的旧值。
+        """
+        if not self.acl_enabled:
+            return []
+        directory_principal = self.principal_directory.lookup(user_id) if self.principal_directory else None
+        return merge_principals(user_id, principal, directory_principal).tokens()
+
+    def _checkpoint_state(self, *, user_id: int, session_id: str) -> dict[str, Any]:
+        """仅从 LangGraph 检查点存储加载先前的线程状态。"""
+        snapshot = self.graph.get_state(
+            self._graph_config(user_id=user_id, session_id=session_id)
+        )
+        return dict(snapshot.values or {})
+
+    def get_session(self, *, user_id: int, session_id: str) -> dict[str, Any] | None:
+        """加载已持久化的会话和历史消息。"""
+        return self.audit_store.get_session(user_id=user_id, session_id=session_id)
+
+    def _graph_config(self, *, user_id: int, session_id: str, stream: bool = False) -> dict[str, Any]:
+        """构造线程配置，并为完整 Agent 轮次预留足够的图节点步数。"""
+        return {
+            "recursion_limit": max(32, self.agent_max_iterations * 4 + 16),
+            "configurable": {
+                "thread_id": f"user:{int(user_id)}:session:{session_id}",
+                "langgraph_user_id": str(int(user_id)),
+                "enterprise_kb_agent_stream": bool(stream),
+            }
+        }
+
+    def close(self) -> None:
+        """关闭后台记忆任务和 PostgreSQL 持久化资源。"""
+        self.memory_runtime.close()
+        disposed: set[int] = set()
+        for store in getattr(self, "managed_stores", []):
+            engine = getattr(store, "engine", None)
+            if engine is None or id(engine) in disposed:
+                continue
+            disposed.add(id(engine))
+            engine.dispose()
+
+    def delete_session(self, *, user_id: int, session_id: str) -> bool:
+        """删除产品历史记录及其对应的 LangGraph 线程状态。"""
+        deleter = getattr(self.audit_store, "delete_session", None)
+        if not callable(deleter):
+            return False
+        deleted = bool(deleter(user_id=user_id, session_id=session_id))
+        if deleted:
+            thread_id = self._graph_config(
+                user_id=user_id,
+                session_id=session_id,
+            )["configurable"]["thread_id"]
+            self.memory_runtime.checkpointer.delete_thread(thread_id)
+        return deleted
+
+    def _build_graph(self):
+        """构建受控 Agent Tool-Calling 工作流。"""
+        builder = StateGraph(GovServiceAgentState)
+        builder.add_node("context_build", self.context_build)
+        builder.add_node("query_image_enrich", self.query_image_enrich)
+        builder.add_node("query_preprocess", self.query_preprocess)
+        builder.add_node("state_gate", self.state_gate)
+        builder.add_node("intent_route", self.intent_route)
+        builder.add_node("agent_prepare", self.agent_prepare)
+        builder.add_node("agent_summarize", self.agent_summarize)
+        builder.add_node("agent_refresh_input", self.agent_refresh_input)
+        builder.add_node("agent_decide", self.agent_decide)
+        builder.add_node("agent_execute_tools", self.agent_execute_tools)
+        builder.add_node("agent_observe", self.agent_observe)
+        builder.add_node("refuse_or_human", self.refuse_or_human)
+        builder.add_node("commit_agent_answer", self.commit_agent_answer)
+        builder.add_node("answer_postprocess", self.answer_postprocess)
+        builder.add_node("audit_log", self.audit_log)
+
+        builder.add_edge(START, "context_build")
+        builder.add_edge("context_build", "query_image_enrich")
+        builder.add_edge("query_image_enrich", "query_preprocess")
+        builder.add_edge("query_preprocess", "state_gate")
+        builder.add_edge("state_gate", "intent_route")
+        builder.add_edge("intent_route", "agent_prepare")
+        builder.add_edge("agent_prepare", "agent_summarize")
+        builder.add_edge("agent_summarize", "agent_decide")
+        builder.add_conditional_edges(
+            "agent_decide",
+            self._agent_decision_route,
+            {
+                "tools": "agent_execute_tools",
+                "commit": "commit_agent_answer",
+                "refuse": "refuse_or_human",
+            },
+        )
+        builder.add_edge("agent_execute_tools", "agent_observe")
+        builder.add_edge("agent_observe", "agent_refresh_input")
+        builder.add_edge("agent_refresh_input", "agent_decide")
+        builder.add_edge("commit_agent_answer", "answer_postprocess")
+        builder.add_edge("refuse_or_human", "answer_postprocess")
+        builder.add_edge("answer_postprocess", "audit_log")
+        builder.add_edge("audit_log", END)
+        return builder.compile(
+            checkpointer=self.memory_runtime.checkpointer,
+            store=self.memory_runtime.store,
+        )
+
+    def _agent_decision_route(self, state: GovServiceAgentState) -> str:
+        """Tool Call 继续循环，无 Tool Call 的文本直接作为最终回答。"""
+        if state.get("agent_next") == "tools":
+            return "tools"
+        if state.get("agent_final_answer"):
+            return "commit"
+        return "refuse"
+
+def chat_trace_input(request: ChatRequest) -> dict[str, Any]:
+    """根据聊天请求构建脱敏后的 trace 输入。"""
+    return safe_value(
+        {
+            "user_id": request.user_id,
+            "session_id": request.session_id or "",
+            "query": request.query,
+            "region_code": request.region_code,
+            "app_version": request.app_version,
+            "policy_version": request.policy_version,
+            "biz_type": request.biz_type,
+            "has_query_image": request.query_image is not None,
+            "query_image": request.query_image.model_dump(exclude={"data_url"}) if request.query_image else None,
+            "metadata_filter": request.metadata_filter,
+        }
+    )
+
+
+def chat_trace_metadata(state: dict[str, Any]) -> dict[str, Any]:
+    """根据工作流状态构建脱敏后的 trace 元数据。"""
+    rag_status = state.get("rag_status") or {}
+    return safe_value(
+        {
+            "langfuse_trace_id": state.get("langfuse_trace_id") or "",
+            "user_id": state.get("user_id"),
+            "session_id": state.get("session_id") or "",
+            "region_code": state.get("region_code") or "",
+            "app_version": state.get("app_version") or "",
+            "policy_version": state.get("policy_version") or "",
+            "biz_type": state.get("biz_type") or "",
+            "route": state.get("route") or "",
+            "intent": state.get("intent") or "",
+            "sub_intent": state.get("sub_intent") or "",
+            "retrieval_chain": state.get("retrieval_chain") or "",
+            "agent_iteration": int(state.get("agent_iteration") or 0),
+            "tool_result_count": len(state.get("tool_results") or []),
+            "answer_mode": state.get("answer_mode") or "",
+            "has_query_image": bool(state.get("query_image")),
+            "agent_message_count": len(state.get("agent_messages") or []),
+            "long_term_context": long_term_trace_metrics(state.get("long_term_context") or {}),
+            "refused": bool(state.get("refused")),
+            "source_count": len(state.get("retrieved_sources") or []),
+            "rag_retrieval_mode": rag_status.get("retrieval_mode") or "",
+            "audit_id": state.get("audit_id") or "",
+        }
+    )
+
+
+def chat_trace_output(state: dict[str, Any]) -> dict[str, Any]:
+    """根据工作流状态构建脱敏后的 trace 输出。"""
+    return safe_value(
+        {
+            "audit_id": state.get("audit_id") or "",
+            "answer": state.get("answer") or "",
+            "refused": bool(state.get("refused")),
+            "refuse_reason": state.get("refuse_reason"),
+            "route": state.get("route") or "",
+            "intent": state.get("intent") or "",
+            "agent_iteration": int(state.get("agent_iteration") or 0),
+            "tool_result_count": len(state.get("tool_results") or []),
+            "source_count": len(state.get("retrieved_sources") or []),
+            "long_term_context": long_term_trace_metrics(state.get("long_term_context") or {}),
+            "rag_status": state.get("rag_status") or {},
+            "suggested_actions": state.get("suggested_actions") or [],
+        }
+    )
+
+
+def long_term_trace_metrics(context: dict[str, Any]) -> dict[str, Any]:
+    """构建长期记忆 trace 指标。"""
+    items = context.get("items") if isinstance(context, dict) else []
+    status = context.get("status") if isinstance(context, dict) else {}
+    cache = context.get("cache") if isinstance(context, dict) else {}
+    return {
+        "memory_count": len(items or []) if isinstance(items, list) else 0,
+        "retrieval_mode": (status or {}).get("retrieval_mode") if isinstance(status, dict) else "",
+        "cache_hit": bool((cache or {}).get("hit")) if isinstance(cache, dict) else False,
+    }

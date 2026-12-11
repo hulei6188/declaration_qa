@@ -1,9 +1,7 @@
 import React from 'react';
 import {
   FlaskConical,
-  Headset,
   GitBranch,
-  Landmark,
   LibraryBig,
   Moon,
   PanelLeftClose,
@@ -15,7 +13,6 @@ import {
 import { escapeHtml } from '../utils.js';
 
 const NAV_ITEMS = [
-  { id: 'human-service', label: '人工服务', icon: Headset },
   { id: 'library', label: '文件库', icon: LibraryBig },
   { id: 'versions', label: '版本管理', icon: GitBranch },
   { id: 'evaluation', label: '评测中心', icon: FlaskConical },
@@ -37,8 +34,8 @@ export default function Sidebar({
   return (
     <aside className="context-pane app-sidebar">
       <div className="sidebar-brand">
-        <span className="sidebar-brand-mark"><Landmark size={18} /></span>
-        <strong>我的agent</strong>
+        <span className="sidebar-brand-mark"><LibraryBig size={18} /></span>
+        <strong>企业知识库助手</strong>
         <button className="icon-button" onClick={onCollapse} title="折叠侧栏" aria-label="折叠侧栏">
           <PanelLeftClose size={16} />
         </button>
@@ -70,7 +67,7 @@ export default function Sidebar({
           ) : sessions.slice(0, 14).map((session) => (
             <div key={session.session_id} className={`sidebar-session${session.session_id === sessionId ? ' active' : ''}`}>
               <button className="sidebar-session-open" onClick={() => onLoadSession(session.session_id)}>
-                <span>{escapeHtml(session.title || '政务服务咨询')}</span>
+                <span>{escapeHtml(session.title || '知识库对话')}</span>
               </button>
               <button
                 className="sidebar-session-delete"
@@ -91,8 +88,8 @@ export default function Sidebar({
           <span>{theme === 'dark' ? '浅色模式' : '深色模式'}</span>
         </button>
         <div className="sidebar-profile">
-          <span>政</span>
-          <div><strong>政务服务工作台</strong><small>Production</small></div>
+          <span>知</span>
+          <div><strong>企业知识库</strong></div>
         </div>
       </div>
     </aside>

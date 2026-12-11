@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "gov-service-agent"
+name = "enterprise-kb-agent"
 version = "0.1.0"
-description = "Agentic RAG service for government service guidance and workflows"
+description = "Agentic RAG service for an internal enterprise knowledge base"
 requires-python = ">=3.10"
 dependencies = [
     "fastapi==0.115.6",
