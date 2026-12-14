@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -164,6 +164,12 @@ class GovServiceAgentSettings(BaseSettings):
     confluence_email: str = Field(default="", alias="GOV_SERVICE_AGENT_CONFLUENCE_EMAIL")
     confluence_token: str = Field(default="", repr=False, alias="GOV_SERVICE_AGENT_CONFLUENCE_TOKEN")
     confluence_acl_tokens: str = Field(default="", alias="GOV_SERVICE_AGENT_CONFLUENCE_ACL_TOKENS")
+    confluence_acl_mode: Literal["fixed", "inherit"] = Field(default="fixed", alias="GOV_SERVICE_AGENT_CONFLUENCE_ACL_MODE")
+    confluence_permission_email: str = Field(default="", alias="GOV_SERVICE_AGENT_CONFLUENCE_PERMISSION_EMAIL")
+    confluence_permission_token: str = Field(default="", repr=False, alias="GOV_SERVICE_AGENT_CONFLUENCE_PERMISSION_TOKEN")
+    confluence_webhook_enabled: bool = Field(default=False, alias="GOV_SERVICE_AGENT_CONFLUENCE_WEBHOOK_ENABLED")
+    confluence_webhook_secret: str = Field(default="", repr=False, alias="GOV_SERVICE_AGENT_CONFLUENCE_WEBHOOK_SECRET")
+    confluence_connect_client_key: str = Field(default="", alias="GOV_SERVICE_AGENT_CONFLUENCE_CONNECT_CLIENT_KEY")
     rocketmq_endpoints: str = Field(default="", alias="GOV_SERVICE_AGENT_ROCKETMQ_ENDPOINTS")
     rocketmq_topic: str = Field(default="knowledge-sync", min_length=1, alias="GOV_SERVICE_AGENT_ROCKETMQ_TOPIC")
     rocketmq_group: str = Field(default="knowledge-indexer", min_length=1, alias="GOV_SERVICE_AGENT_ROCKETMQ_GROUP")
@@ -182,6 +188,12 @@ class GovServiceAgentSettings(BaseSettings):
     )
 
     seed_knowledge: bool = Field(default=False, alias="GOV_SERVICE_AGENT_SEED_KNOWLEDGE")
+
+    @model_validator(mode="after")
+    def require_confluence_acl(self) -> "GovServiceAgentSettings":
+        if self.confluence_acl_mode == "inherit" and not self.acl_enabled:
+            raise ValueError("继承 Confluence 权限需要开启 GOV_SERVICE_AGENT_ACL_ENABLED")
+        return self
 
     @property
     def is_production(self) -> bool:

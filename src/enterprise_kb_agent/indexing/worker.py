@@ -10,7 +10,8 @@ from threading import Event
 from sqlalchemy import create_engine
 
 from enterprise_kb_agent.core.config import get_settings
-from enterprise_kb_agent.indexing.sync.confluence import ConfluenceError, ConfluenceSource
+from enterprise_kb_agent.indexing.sync.confluence import ConfluenceSource
+from enterprise_kb_agent.indexing.sync.confluence_events import ConfluenceError
 from enterprise_kb_agent.indexing.sync.polling import poll_changes
 from enterprise_kb_agent.indexing.sync.transport import consume_one, dispatch_one, rocketmq_client
 from enterprise_kb_agent.storage.repository.sync import SyncRepository
@@ -30,9 +31,11 @@ def main() -> None:
     sources = {}
     if settings.sync_feed_url:
         sources["变更接口"] = lambda repo: poll_changes(settings, repo)
-    if settings.confluence_base_url:
+    confluence = None
+    if settings.confluence_base_url or settings.confluence_webhook_enabled:
         try:
-            sources["Confluence"] = ConfluenceSource(settings).poll
+            confluence = ConfluenceSource(settings)
+            sources["Confluence"] = confluence.poll
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
     if args.poll_once and not sources:
@@ -64,6 +67,17 @@ def main() -> None:
             poll_once(name, fetch)
             stop.wait(settings.sync_poll_seconds)
 
+    def process_webhooks(source: ConfluenceSource):
+        while not stop.is_set():
+            try:
+                if not source.process_webhooks(repository, stop):
+                    stop.wait(1)
+            except Exception as exc:
+                # 失败通知保留至租约到期，避免把响应正文和凭据写入日志。
+                error = str(exc) if isinstance(exc, ConfluenceError) else type(exc).__name__
+                logger.error("Confluence Webhook 回查失败，稍后重试 (%s)", error)
+                stop.wait(5)
+
     def relay():
         while not stop.is_set():
             try:
@@ -85,8 +99,11 @@ def main() -> None:
 
         workflow = create_workflow(settings)
         try:
-            with ThreadPoolExecutor(max_workers=1 + len(sources), thread_name_prefix="knowledge-sync") as pool:
+            workers = 1 + len(sources) + int(settings.confluence_webhook_enabled)
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="knowledge-sync") as pool:
                 pool.submit(relay)
+                if settings.confluence_webhook_enabled and confluence is not None:
+                    pool.submit(process_webhooks, confluence)
                 for name, fetch in sources.items():
                     pool.submit(poll, name, fetch)
                 try:

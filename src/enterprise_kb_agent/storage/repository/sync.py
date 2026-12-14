@@ -69,6 +69,38 @@ class SyncRepository(EngineBackedRepository):
             # 不同变更源可能同时补拉相同事件，固定插入顺序避免交叉等待。
             return sum(self._insert(connection, event) for event in sorted(page.events, key=lambda item: item.job_id))
 
+    def notify_confluence(self, site_prefix: str, page_id: str) -> int:
+        """同一页面只需回查一次。回查期间的新通知也会重新变为可领取。"""
+        with self.engine.begin() as connection:
+            return connection.execute(text("""
+                INSERT INTO declaration_qa.confluence_webhook_inbox (site_prefix, page_id)
+                VALUES (:site, :page)
+                ON CONFLICT (site_prefix, page_id) DO UPDATE
+                SET notice_id = EXCLUDED.notice_id, ready_at = EXCLUDED.ready_at
+                RETURNING notice_id
+            """), {"site": site_prefix, "page": page_id}).scalar_one()
+
+    def claim_confluence(self, site_prefix: str) -> tuple[int, str] | None:
+        """短事务领取，外部 HTTP 调用不占用数据库连接。失败或进程退出后租期届满可重试。"""
+        with self.engine.begin() as connection:
+            row = connection.execute(text("""
+                WITH due AS (
+                    SELECT notice_id FROM declaration_qa.confluence_webhook_inbox
+                    WHERE site_prefix = :site AND ready_at <= CURRENT_TIMESTAMP
+                    ORDER BY ready_at, notice_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                )
+                UPDATE declaration_qa.confluence_webhook_inbox AS i
+                SET ready_at = CURRENT_TIMESTAMP + interval '5 minutes'
+                FROM due WHERE i.notice_id = due.notice_id RETURNING i.notice_id, i.page_id
+            """), {"site": site_prefix}).one_or_none()
+            return (row.notice_id, row.page_id) if row else None
+
+    def complete_confluence(self, notice_id: int) -> None:
+        with self.engine.begin() as connection:
+            connection.execute(text("""
+                DELETE FROM declaration_qa.confluence_webhook_inbox WHERE notice_id = :notice
+            """), {"notice": notice_id})
+
     def claim(self) -> str | None:
         """短事务领取一条待发消息。中途退出或消息未消费时，租期结束后可再次投递。"""
         with self.engine.begin() as connection:

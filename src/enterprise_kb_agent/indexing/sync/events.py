@@ -8,13 +8,17 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from enterprise_kb_agent.indexing.changes import fingerprint, source_metadata
-from enterprise_kb_agent.rag.access import normalize_acl_token
+from enterprise_kb_agent.rag.access import ACL_DENY_ALL_TOKEN, normalize_acl_token
 
 
 def source_acl_tokens(tokens: Any) -> list[str]:
     """外部来源必须显式声明可见范围，不能回退到全员可见。"""
     if not isinstance(tokens, list) or not tokens:
         raise ValueError("需显式指定 metadata.acl_tokens，全员可见请使用 ['all']")
+    if ACL_DENY_ALL_TOKEN in tokens:
+        if tokens != [ACL_DENY_ALL_TOKEN]:
+            raise ValueError("拒绝访问标记不能与授权 ACL 混用")
+        return [ACL_DENY_ALL_TOKEN]
     normalized = set()
     for item in tokens:
         token = normalize_acl_token(item) if isinstance(item, str) else ""

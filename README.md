@@ -6,7 +6,7 @@
 
 - Agent 每次使用 `knowledge_search(query, strategy, modality)` 检索一个子问题，按证据覆盖情况迭代检索，并引用当前轮证据。
 - Milvus 向量召回与 Elasticsearch 关键词召回经 RRF 融合和重排后返回。
-- 通过 Confluence、Webhook、PostgreSQL CDC 行事件和分页轮询同步知识，支持文档级 ACL 与组织维度过滤。
+- 通过 Confluence 原生 Webhook 与轮询、通用 Webhook、PostgreSQL CDC 行事件和分页变更接口同步知识，支持文档级 ACL 与组织维度过滤。
 - PostgreSQL 持久化会话和审计。Langfuse、Ragas 与版本化评测集记录检索和回答表现。
 
 ## 架构
@@ -65,10 +65,12 @@ docker compose up -d postgres postgres-eval redis milvus elasticsearch mq-proxy 
 
 本地 Compose 的 `mq-init` 等待 Broker 注册后创建 `knowledge-sync` Topic 和 `knowledge-indexer` 消费组。代理向宿主机上的 Worker 通告 `127.0.0.1:32681`。跨主机部署时，同时调整代理通告地址、端口映射与客户端地址，确保 Worker 能直接连接返回的地址。
 
-已有主库只需执行下列迁移。切换前先处理完旧 RQ 索引队列中的任务，历史任务不会自动重放。
+已有主库按顺序执行尚未应用的迁移。只在启用 Confluence 原生 Webhook 时需要 `019`。切换前先处理完旧 RQ 索引队列中的任务，历史任务不会自动重放。
 
 ```powershell
 Get-Content .\sql\postgresql\018_knowledge_sync.sql -Raw |
+  docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U agentbase -d agentbase
+Get-Content .\sql\postgresql\019_confluence_webhook.sql -Raw |
   docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U agentbase -d agentbase
 ```
 
@@ -161,7 +163,7 @@ LANGFUSE_BASE_URL=http://localhost:3000
 文档正文由源系统维护。文件库支持按名称、来源或外部 ID 检索，版本管理保留发布、下线、灰度和已有历史版本的对比与回滚。手动文件上传、粘贴入库、手动创建版本的接口已移除。聊天图片独立处理。
 
 ```text
-Confluence 空间（Cloud / 自建）─┐
+Confluence 页面通知 / 定时轮询 ─┐
 Webhook / PostgreSQL CDC 行事件 ─┤
 分页变更接口（默认每 5 分钟） ───┴→ PostgreSQL 任务与待投递记录 → RocketMQ → 索引 Worker
                                                                       ↓
@@ -174,7 +176,7 @@ API 与 Worker 使用同一主库和索引配置。使用 `python -m enterprise_
 
 在 Worker 的 `.env` 中配置以下字段。`GOV_SERVICE_AGENT_CONFLUENCE_BASE_URL` 留空会关闭连接器。配置生效后，Worker 启动时立即同步，此后每隔 `GOV_SERVICE_AGENT_SYNC_POLL_SECONDS` 秒同步一次，默认 300 秒。通用变更接口可同时使用。
 
-**权限范围** 连接器会将服务账号可读的指定空间内的当前页面发布到知识库。所有页面共用 `GOV_SERVICE_AGENT_CONFLUENCE_ACL_TOKENS`，不会复制 Confluence 的逐页限制、用户或群组。请使用只读账号，只授予它目标读者都有权阅读的页面。受限文档要求 API 和 Worker 均启用 ACL，并配置用户身份和组映射。只有全部内容都允许知识库全员阅读时，才可单独填写 `all`。可见范围留空会拒绝启动同步。
+**权限范围** 连接器只导入正文读取账号可读的指定空间内的当前页面。`GOV_SERVICE_AGENT_CONFLUENCE_ACL_MODE` 默认为 `fixed`，所有页面共用 `GOV_SERVICE_AGENT_CONFLUENCE_ACL_TOKENS`；此模式要求所有同步页面具有一致的目标读者，可见范围必填，只有全部内容都允许知识库全员阅读时才可单独填写 `all`。设置为 `inherit` 后，连接器按每页的有效阅读权限生成本地用户 ACL，配置方式见下文。受限文档要求 API 和 Worker 均启用 ACL，并使用可信认证身份。
 
 Cloud 配置示例，空间 Key 和 ACL 用英文逗号分隔。将占位值换成实际值，令牌只保存在本地环境或密钥管理服务中。
 
@@ -186,19 +188,90 @@ GOV_SERVICE_AGENT_CONFLUENCE_EMAIL=kb-reader@example.com
 GOV_SERVICE_AGENT_CONFLUENCE_TOKEN=<API_TOKEN>
 GOV_SERVICE_AGENT_CONFLUENCE_CLOUD_ID=
 GOV_SERVICE_AGENT_ACL_ENABLED=true
+GOV_SERVICE_AGENT_CONFLUENCE_ACL_MODE=fixed
 GOV_SERVICE_AGENT_CONFLUENCE_ACL_TOKENS=group:engineering
 ```
 
 - **Cloud** 使用账号邮箱和 API token。带作用域的令牌需填写站点 Cloud ID，并授权读取空间和页面（`read:space:confluence`、`read:page:confluence`）。此时请求会通过 Atlassian API 网关发送，文档链接仍指向原站点。普通站点令牌留空 Cloud ID。
 - **Data Center** 将 `EDITION` 改为 `data_center`，`BASE_URL` 改为自建站点 HTTPS 根地址，保留实际上下文路径（如 `https://wiki.example.com/confluence`）。`TOKEN` 使用只读账号的个人访问令牌（PAT），`EMAIL` 和 `CLOUD_ID` 留空。
 
+**自动继承逐页权限** 在上述连接配置基础上，API 和 Worker 使用一致的 ACL 开关及用户目录，Worker 设置以下继承配置：
+
+```dotenv
+GOV_SERVICE_AGENT_ACL_ENABLED=true
+GOV_SERVICE_AGENT_ACL_DIRECTORY_FILE=/absolute/path/confluence-directory.json
+GOV_SERVICE_AGENT_CONFLUENCE_ACL_MODE=inherit
+GOV_SERVICE_AGENT_CONFLUENCE_ACL_TOKENS=
+GOV_SERVICE_AGENT_CONFLUENCE_PERMISSION_EMAIL=kb-permissions@example.com
+GOV_SERVICE_AGENT_CONFLUENCE_PERMISSION_TOKEN=<PERMISSION_API_TOKEN>
+```
+
+目录 JSON 的键是本系统认证后的用户 ID，Cloud 使用稳定的 `accountId` 做关联，不使用邮箱、显示名或群组同名匹配：
+
+```json
+{
+  "users": {
+    "1001": {
+      "departments": ["tech/infra/sre"],
+      "groups": ["engineering"],
+      "confluence_account_id": "<atlassian-account-id-1001>"
+    },
+    "1002": {
+      "departments": ["tech/infra"],
+      "groups": ["engineering"],
+      "confluence_account_id": "<atlassian-account-id-1002>"
+    }
+  }
+}
+```
+
+Data Center 将每个用户的 `confluence_account_id` 换成 `confluence_user_key`，值使用 Confluence 的稳定 `userKey`。映射须一对一；重复字段、重复远端账号或无效目录会中止同步。无映射用户不会获得授权。同步最终仅生成 `user:1001` 这样的个人 ACL，不直接复制远端用户组名；部门和群组字段用于本地目录及可选的 ACL 上限。
+
+- **Cloud 权限读取** 对每个映射账号调用内容权限检查接口检查 `read`。检查其他账号要求查询账号具备 `Confluence Administrator` 全局权限。使用带作用域的令牌时，还需 `read:content.permission:confluence`（细粒度）或 `read:confluence-content.permission`（经典）权限作用域。查询复用正文连接的 Cloud ID，自动将 v2 路径切换到 v1，保留 `/ex/confluence/<cloudId>/wiki` 网关前缀。
+- **Data Center 权限读取** 先从活跃许可用户列表排除停用、已删除或无许可的账号，再读取映射用户的组关系、用户及群组的全局 `use` 和空间 `read` 权限，最后与页面及全部祖先的阅读限制逐层求交集。查询账号必须有权读取这些接口和祖先页面。采用普通用户的显式阅读授权，不向本地复制匿名访问或管理员绕过限制的能力；部署版本须支持相应 REST 接口。活跃用户接口依赖远端搜索索引，站点重建索引期间其结果可能暂不完整。
+- **账号与上限** `PERMISSION_EMAIL`、`PERMISSION_TOKEN` 留空时分别复用正文读取凭据；Data Center 仅使用令牌，邮箱留空。可为权限查询单独提供凭据，正文仍使用原只读账号。继承模式的 `ACL_TOKENS` 留空或单独填 `all` 表示不额外收窄；填写 `group:engineering`、`dept:tech` 或个人 token 则根据本地目录进一步取交集，不能扩大 Confluence 授权。`all` 不得与受限 token 混用。
+- **无授权与失败** 页面无匹配读者时写入独立的拒绝访问标记，索引不会将它回退成 `all`，空身份也无法匹配。权限查询失败、分页不完整或阅读限制未展开时中止当前同步并等待重试，不生成默认公开 ACL。已有索引保留上一成功同步的 ACL，直到后续更新或下线任务完成。
+- **权限变化** 每轮轮询重新加载目录、读取页面详情并计算权限，ACL 参与页面策略指纹。即使正文版本不变，祖先限制、空间授权、远端组成员或本地映射发生变化，导致有效读者变化后仍会提交新索引任务。页面 Webhook 会重新读取该页权限；祖先及空间变更影响的子页面、账号或组变化，以及没有发出页面通知的变更，由后续轮询补齐。生效时间还包括队列和索引处理耗时，不是请求时实时鉴权。Cloud 请求量随页面数和映射账号数增长，应按规模设置轮询间隔。
+
 **运行条件** 按快速开始安装依赖和启动 PostgreSQL、RocketMQ。已有主库需应用 `018_knowledge_sync.sql`，连接器复用其中的游标和任务表。配置完成后运行 `./restart-app.bat worker`，已运行的 Worker 需要重启。`--poll-once` 对所有已配置的源各拉取一轮，只写入任务和游标。
 
-**更新与删除** 每轮分页读取空间的页面列表，按站点和页面 ID 识别文档。只对新增、版本变化、跨空间移动、恢复或 ACL 变化的页面读取正文。同步保留标题、正文文本、表格文字、来源链接和原始页面版本，不下载附件、不执行宏。页面事件和游标在同一事务内提交。连接器维护独立递增的同步版本，允许同一页面以原版本恢复。
+**更新与删除** 每轮分页读取空间的页面列表，按站点和页面 ID 识别文档。`fixed` 模式只对新增、版本变化、跨空间移动、恢复或固定 ACL 变化的页面读取正文；`inherit` 模式每轮读取详情和权限，只在页面版本、空间或有效 ACL 变化时提交索引任务。同步保留标题、正文文本、表格文字、来源链接和原始页面版本，不下载附件、不执行宏。页面事件和游标在同一事务内提交。连接器维护独立递增的同步版本，允许同一页面以原版本恢复。
 
 只有所有配置空间均完成枚举后，才会按 ID 再查缺失页面。页面返回 404（也可能因服务账号失去可见权限）、不再处于当前发布状态或已移出所选空间时，会提交知识库删除任务。网络异常、鉴权失败或分页中断不会按缺失批量删除。停用连接器或从配置中移除整个空间会停止跟踪，已导入的文档仍保留，收回访问权限时需另行下线这些文档。
 
-#### 变更通知
+#### Confluence 原生 Webhook
+
+回调地址为 `POST /api/declaration-qa/knowledge/sync/confluence`。启用后可以直接发送页面事件 JSON，无需组装 `DocumentChange`。定时轮询继续补漏。每套配置对应一个站点，请使用 HTTPS，保留原始请求体、签名和认证头，回调 URL 不带查询参数。
+
+已有主库在 `018` 的基础上执行 `019_confluence_webhook.sql`。在 API 和常驻 Worker 中配置一致的 `CONFLUENCE_BASE_URL`、`CONFLUENCE_EDITION`、主库和下列开关。Worker 继续使用上文的只读账号、空间与 ACL。签名密钥只需配置在 API，单独存放，不要复用 REST 令牌或内部 API Key。配置后重启 API 和常驻 Worker。
+
+```dotenv
+GOV_SERVICE_AGENT_CONFLUENCE_WEBHOOK_ENABLED=true
+GOV_SERVICE_AGENT_CONFLUENCE_WEBHOOK_SECRET=<站点的回调密钥>
+GOV_SERVICE_AGENT_CONFLUENCE_CONNECT_CLIENT_KEY=
+```
+
+| 通知来源 | 配置和签名方式 |
+| --- | --- |
+| Data Center | 在管理后台的 Webhooks 中填写回调 URL，Secret 与 `WEBHOOK_SECRET` 一致，`CONNECT_CLIENT_KEY` 留空。接收端按原始请求体校验 `X-Hub-Signature` 的 HMAC-SHA256。 |
+| Cloud Connect | 使用已安装应用的 `sharedSecret` 和 `clientKey` 分别填写 `WEBHOOK_SECRET`、`CONNECT_CLIENT_KEY`。在描述符中把页面事件的 `url` 设为上述完整相对路径，保留请求体。接收端校验 `Authorization: JWT …` 的 HS256 签名、签发方、时间和请求路径哈希（qsh）。此模式不接受 HMAC。应用安装和密钥轮换由部署方管理。 |
+| Cloud Forge | 由 Forge 触发器将原始事件对象序列化为 JSON，使用独立的 `WEBHOOK_SECRET` 对实际发送的字节计算 HMAC-SHA256，设置 `X-Hub-Signature: sha256=<小写十六进制摘要>`。`CONNECT_CLIENT_KEY` 留空。支持 Forge 事件格式，未实现 Forge Remote 的 FIT 验证。 |
+
+按站点支持的事件订阅 `page_created`、`page_updated`、`page_moved`、`page_trashed`、`page_removed`、`page_restored`、`page_archived`、`page_unarchived` 等。接收端支持 `X-Event-Key`、`event`、`webhookEvent` 和 `eventType`。Connect 也可只带 `page` 对象。以下为两种请求体的精简示例。
+
+```json
+{"event":"page_updated","page":{"id":12345,"spaceKey":"ENG","version":8}}
+```
+
+```json
+{"eventType":"avi:confluence:restored:page","content":{"type":"page","id":"12345"}}
+```
+
+- `202` 返回 `notice_id` 和 `page_id`，表示通知已写入 `declaration_qa.confluence_webhook_inbox`。该序号仅用于标识通知，索引任务在回查后按需创建。签名通过的非页面事件返回 `204`。格式或页面 ID 错误返回 `400`，签名错误返回 `401`，请求体超过 1 MiB 返回 `413`，未开启返回 `404`，配置或入库不可用返回 `503`。
+- 同站点同页面的待处理通知合并。常驻 Worker 空闲时每秒检查一次，按页面 ID 向配置的站点读取当前状态。通知中的链接、正文、版本、空间和 ACL 均不用于写入。只有已同步且仍在跟踪范围内的页面才可能下线，迟到的删除通知会重新确认页面是否已恢复。`fixed` 使用统一 ACL，`inherit` 回查该页当前有效阅读权限；支持站点发出的页面权限更新通知，未覆盖的权限变化由轮询补齐。
+- 回查失败或 Worker 退出时，未确认的通知可在 5 分钟租约到期后再次领取。回查期间收到的新通知保留独立序号。轮询和推送共用页面游标、递增版本和 Outbox，避免对同一快照重复建任务。`--poll-once` 只执行轮询。
+
+#### 通用变更通知
 
 可信上游携带 `X-Gov-Service-Agent-API-Key` 向 `POST /api/declaration-qa/knowledge/sync/events` 提交单条事件。服务端用 `GOV_SERVICE_AGENT_INTERNAL_API_KEY` 验证服务身份。`202` 表示任务已持久化，响应中的 `job_id` 可查询进度。`upsert` 需要完整文本或 Markdown 和显式的 `metadata.acl_tokens`。全员公开请传 `["all"]`。受限知识需要 API 和 Worker 同时启用 ACL。
 
@@ -224,7 +297,7 @@ GOV_SERVICE_AGENT_CONFLUENCE_ACL_TOKENS=group:engineering
 
 #### 数据库变更与轮询补漏
 
-同一接口和轮询页还可接收 PostgreSQL CDC 行事件，可带 `payload` 外层。`op` 为 `c`、`r`、`u` 时读取 `after` 的 `id`、`title`、`content`、`metadata` 和可选 `source_url`，`d` 读取 `before.id`。`source.db`、`source.schema`、`source.table` 拼成来源，例如 `corp.public.docs`，`source.lsn` 是正整数版本号。若源端同一文档有多次变更共用 LSN，适配器需先生成递增版本，再发送上面的标准事件。数据库日志采集和 Git 通知转换由上游负责。Confluence 可直接配置下方的只读轮询。若使用原生 Webhook，仍需上游转换为标准事件。
+同一接口和轮询页还可接收 PostgreSQL CDC 行事件，可带 `payload` 外层。`op` 为 `c`、`r`、`u` 时读取 `after` 的 `id`、`title`、`content`、`metadata` 和可选 `source_url`，`d` 读取 `before.id`。`source.db`、`source.schema`、`source.table` 拼成来源，例如 `corp.public.docs`，`source.lsn` 是正整数版本号。若源端同一文档有多次变更共用 LSN，适配器需先生成递增版本，再发送上面的标准事件。数据库日志采集和 Git 通知转换由上游负责。Confluence 原生事件使用上方的专用回调接口。
 
 配置 `GOV_SERVICE_AGENT_SYNC_FEED_URL` 后，Worker 启动时立即拉取，之后按 `GOV_SERVICE_AGENT_SYNC_POLL_SECONDS` 轮询。留空时关闭该变更接口的轮询，不影响 Confluence 同步。可用 `GOV_SERVICE_AGENT_SYNC_FEED_TOKEN` 设置出站 Bearer 凭据。上游提供 `GET <feed>?cursor=<上页游标>&limit=100`，首次游标为空。每页最多 100 条，响应示例如下。
 
@@ -236,7 +309,7 @@ GOV_SERVICE_AGENT_CONFLUENCE_ACL_TOKENS=group:engineering
 }
 ```
 
-上游可用变更日志序号或 `(updated_at, 唯一变更 ID)` 作为稳定游标。有事件或还有下一页时必须推进游标。空闲时返回空数组、原游标和 `has_more=false`。每页的游标和任务在同一事务提交，失败后从最后成功页继续。Webhook 不会推进补拉游标。单次最多处理 100 页，积压可用下一轮继续补拉。
+上游可用变更日志序号或 `(updated_at, 唯一变更 ID)` 作为稳定游标。有事件或还有下一页时必须推进游标。空闲时返回空数组、原游标和 `has_more=false`。每页的游标和任务在同一事务提交，失败后从最后成功页继续。通用 Webhook 不会推进该变更接口的补拉游标。单次最多处理 100 页，积压可用下一轮继续补拉。
 
 #### 异步任务和失败恢复
 
@@ -359,7 +432,8 @@ GitHub Actions 中配置 `EVAL_BASE_URL`、数据集 ID、基线 Run ID 和 `EVA
 | 流式问答 | `POST /chat/stream` |
 | 会话 | `GET /sessions` |
 | Agent Run | `GET /agent-runs/{run_id}` |
-| 知识源通知 | `POST /knowledge/sync/events` |
+| Confluence 原生页面通知 | `POST /knowledge/sync/confluence` |
+| 通用知识源通知 | `POST /knowledge/sync/events` |
 | 文档列表 | `GET /knowledge/documents` |
 | 历史版本对比 | `GET /knowledge/documents/{left}/compare/{right}` |
 | 索引任务 / 重试 | `GET /index-jobs/{id}`、`POST /index-jobs/{id}/retry` |

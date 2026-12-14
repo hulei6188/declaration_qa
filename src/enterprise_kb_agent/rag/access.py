@@ -20,6 +20,8 @@ ACL_FILTER_KEY = "acl_tokens"
 ACL_PUBLIC_TOKEN = "all"
 # 永远不会出现在文档上的哨兵值：主体没有任何 token 时用它保证过滤条件仍然生效（拒绝全部）。
 ACL_DENY_TOKEN = "__deny__"
+# 文档拒绝标记与空主体过滤哨兵不同，避免两者相交。主体归一化仍拒绝所有内部 token。
+ACL_DENY_ALL_TOKEN = "__deny_all__"
 ACL_TOKEN_MAX_LENGTH = 120
 
 
@@ -46,7 +48,11 @@ def normalize_acl_tokens(value: Any) -> list[str]:
 
 def chunk_acl_tokens(metadata: dict[str, Any] | None) -> list[str]:
     """返回片段写入索引时使用的 ACL token；未声明权限的文档默认全员可见。"""
-    return normalize_acl_tokens((metadata or {}).get(ACL_FILTER_KEY)) or [ACL_PUBLIC_TOKEN]
+    value = (metadata or {}).get(ACL_FILTER_KEY)
+    items = value if isinstance(value, (list, tuple, set, frozenset)) else [value]
+    if ACL_DENY_ALL_TOKEN in items:
+        return [ACL_DENY_ALL_TOKEN]
+    return normalize_acl_tokens(value) or [ACL_PUBLIC_TOKEN]
 
 
 def department_tokens(department: Any) -> list[str]:
