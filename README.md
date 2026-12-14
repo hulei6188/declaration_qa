@@ -6,7 +6,7 @@
 
 - Agent 每次使用 `knowledge_search(query, strategy, modality)` 检索一个子问题，按证据覆盖情况迭代检索，并引用当前轮证据。
 - Milvus 向量召回与 Elasticsearch 关键词召回经 RRF 融合和重排后返回。
-- 通过 Webhook、PostgreSQL CDC 行事件和分页轮询同步知识，支持文档级 ACL 与组织维度过滤。
+- 通过 Confluence、Webhook、PostgreSQL CDC 行事件和分页轮询同步知识，支持文档级 ACL 与组织维度过滤。
 - PostgreSQL 持久化会话和审计。Langfuse、Ragas 与版本化评测集记录检索和回答表现。
 
 ## 架构
@@ -161,13 +161,42 @@ LANGFUSE_BASE_URL=http://localhost:3000
 文档正文由源系统维护。文件库支持按名称、来源或外部 ID 检索，版本管理保留发布、下线、灰度和已有历史版本的对比与回滚。手动文件上传、粘贴入库、手动创建版本的接口已移除。聊天图片独立处理。
 
 ```text
-Webhook / PostgreSQL CDC 行事件 ─┐
+Confluence 空间（Cloud / 自建）─┐
+Webhook / PostgreSQL CDC 行事件 ─┤
 分页变更接口（默认每 5 分钟） ───┴→ PostgreSQL 任务与待投递记录 → RocketMQ → 索引 Worker
                                                                       ↓
                                       文档去重 → 分块与向量化 → PostgreSQL / Milvus / ES
 ```
 
 API 与 Worker 使用同一主库和索引配置。使用 `python -m enterprise_kb_agent.indexing.worker` 或 `./restart-app.bat worker` 启动常驻进程，它同时负责轮询、发送和消费。`--poll-once` 只补拉一轮并持久化，投递和消费仍由常驻 Worker 完成。RocketMQ 使用独立的普通消息 Topic。生产环境可配置 `GOV_SERVICE_AGENT_ROCKETMQ_ACCESS_KEY`、`GOV_SERVICE_AGENT_ROCKETMQ_SECRET_KEY` 和 `GOV_SERVICE_AGENT_ROCKETMQ_TLS`。
+
+#### 直接同步 Confluence
+
+在 Worker 的 `.env` 中配置以下字段。`GOV_SERVICE_AGENT_CONFLUENCE_BASE_URL` 留空会关闭连接器。配置生效后，Worker 启动时立即同步，此后每隔 `GOV_SERVICE_AGENT_SYNC_POLL_SECONDS` 秒同步一次，默认 300 秒。通用变更接口可同时使用。
+
+**权限范围** 连接器会将服务账号可读的指定空间内的当前页面发布到知识库。所有页面共用 `GOV_SERVICE_AGENT_CONFLUENCE_ACL_TOKENS`，不会复制 Confluence 的逐页限制、用户或群组。请使用只读账号，只授予它目标读者都有权阅读的页面。受限文档要求 API 和 Worker 均启用 ACL，并配置用户身份和组映射。只有全部内容都允许知识库全员阅读时，才可单独填写 `all`。可见范围留空会拒绝启动同步。
+
+Cloud 配置示例，空间 Key 和 ACL 用英文逗号分隔。将占位值换成实际值，令牌只保存在本地环境或密钥管理服务中。
+
+```dotenv
+GOV_SERVICE_AGENT_CONFLUENCE_EDITION=cloud
+GOV_SERVICE_AGENT_CONFLUENCE_BASE_URL=https://your-team.atlassian.net/wiki
+GOV_SERVICE_AGENT_CONFLUENCE_SPACE_KEYS=ENG,OPS
+GOV_SERVICE_AGENT_CONFLUENCE_EMAIL=kb-reader@example.com
+GOV_SERVICE_AGENT_CONFLUENCE_TOKEN=<API_TOKEN>
+GOV_SERVICE_AGENT_CONFLUENCE_CLOUD_ID=
+GOV_SERVICE_AGENT_ACL_ENABLED=true
+GOV_SERVICE_AGENT_CONFLUENCE_ACL_TOKENS=group:engineering
+```
+
+- **Cloud** 使用账号邮箱和 API token。带作用域的令牌需填写站点 Cloud ID，并授权读取空间和页面（`read:space:confluence`、`read:page:confluence`）。此时请求会通过 Atlassian API 网关发送，文档链接仍指向原站点。普通站点令牌留空 Cloud ID。
+- **Data Center** 将 `EDITION` 改为 `data_center`，`BASE_URL` 改为自建站点 HTTPS 根地址，保留实际上下文路径（如 `https://wiki.example.com/confluence`）。`TOKEN` 使用只读账号的个人访问令牌（PAT），`EMAIL` 和 `CLOUD_ID` 留空。
+
+**运行条件** 按快速开始安装依赖和启动 PostgreSQL、RocketMQ。已有主库需应用 `018_knowledge_sync.sql`，连接器复用其中的游标和任务表。配置完成后运行 `./restart-app.bat worker`，已运行的 Worker 需要重启。`--poll-once` 对所有已配置的源各拉取一轮，只写入任务和游标。
+
+**更新与删除** 每轮分页读取空间的页面列表，按站点和页面 ID 识别文档。只对新增、版本变化、跨空间移动、恢复或 ACL 变化的页面读取正文。同步保留标题、正文文本、表格文字、来源链接和原始页面版本，不下载附件、不执行宏。页面事件和游标在同一事务内提交。连接器维护独立递增的同步版本，允许同一页面以原版本恢复。
+
+只有所有配置空间均完成枚举后，才会按 ID 再查缺失页面。页面返回 404（也可能因服务账号失去可见权限）、不再处于当前发布状态或已移出所选空间时，会提交知识库删除任务。网络异常、鉴权失败或分页中断不会按缺失批量删除。停用连接器或从配置中移除整个空间会停止跟踪，已导入的文档仍保留，收回访问权限时需另行下线这些文档。
 
 #### 变更通知
 
@@ -195,9 +224,9 @@ API 与 Worker 使用同一主库和索引配置。使用 `python -m enterprise_
 
 #### 数据库变更与轮询补漏
 
-同一接口和轮询页还可接收 PostgreSQL CDC 行事件，可带 `payload` 外层。`op` 为 `c`、`r`、`u` 时读取 `after` 的 `id`、`title`、`content`、`metadata` 和可选 `source_url`，`d` 读取 `before.id`。`source.db`、`source.schema`、`source.table` 拼成来源，例如 `corp.public.docs`，`source.lsn` 是正整数版本号。若源端同一文档有多次变更共用 LSN，适配器需先生成递增版本，再发送上面的标准事件。数据库日志采集、Git 和 Confluence 的原生通知转换由上游负责。
+同一接口和轮询页还可接收 PostgreSQL CDC 行事件，可带 `payload` 外层。`op` 为 `c`、`r`、`u` 时读取 `after` 的 `id`、`title`、`content`、`metadata` 和可选 `source_url`，`d` 读取 `before.id`。`source.db`、`source.schema`、`source.table` 拼成来源，例如 `corp.public.docs`，`source.lsn` 是正整数版本号。若源端同一文档有多次变更共用 LSN，适配器需先生成递增版本，再发送上面的标准事件。数据库日志采集和 Git 通知转换由上游负责。Confluence 可直接配置下方的只读轮询。若使用原生 Webhook，仍需上游转换为标准事件。
 
-配置 `GOV_SERVICE_AGENT_SYNC_FEED_URL` 后，Worker 启动时立即拉取，之后按 `GOV_SERVICE_AGENT_SYNC_POLL_SECONDS` 轮询。留空时仅接收推送。可用 `GOV_SERVICE_AGENT_SYNC_FEED_TOKEN` 设置出站 Bearer 凭据。上游提供 `GET <feed>?cursor=<上页游标>&limit=100`，首次游标为空。每页最多 100 条，响应示例如下。
+配置 `GOV_SERVICE_AGENT_SYNC_FEED_URL` 后，Worker 启动时立即拉取，之后按 `GOV_SERVICE_AGENT_SYNC_POLL_SECONDS` 轮询。留空时关闭该变更接口的轮询，不影响 Confluence 同步。可用 `GOV_SERVICE_AGENT_SYNC_FEED_TOKEN` 设置出站 Bearer 凭据。上游提供 `GET <feed>?cursor=<上页游标>&limit=100`，首次游标为空。每页最多 100 条，响应示例如下。
 
 ```json
 {

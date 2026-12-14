@@ -23,6 +23,7 @@ dependencies = [
     "rq==2.1.0",
     "rocketmq-python-client==5.1.2",
     "requests==2.34.2",
+    "beautifulsoup4>=4.12,<5",
     "elasticsearch==8.19.2",
     "langchain==0.3.27",
     "langchain-core==0.3.80",

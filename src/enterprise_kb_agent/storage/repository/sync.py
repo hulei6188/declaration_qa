@@ -44,6 +44,15 @@ class SyncRepository(EngineBackedRepository):
                 SELECT cursor_value FROM declaration_qa.knowledge_sync_cursors WHERE feed = :feed
             """), {"feed": feed}).scalar_one_or_none() or ""
 
+    def cursors_by_prefix(self, prefix: str) -> dict[str, str]:
+        """批量读取同一站点的页面游标，返回去除命名空间后的页面 ID。"""
+        with self.engine.connect() as connection:
+            rows = connection.execute(text("""
+                SELECT feed, cursor_value FROM declaration_qa.knowledge_sync_cursors
+                WHERE starts_with(feed, :prefix)
+            """), {"prefix": prefix})
+            return {feed[len(prefix):]: cursor for feed, cursor in rows}
+
     def accept_page(self, feed: str, expected: str, page: ChangePage) -> int | None:
         """页面与游标一并提交。另一实例已推进时丢弃旧页。"""
         with self.engine.begin() as connection:

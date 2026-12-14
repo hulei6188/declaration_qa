@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -156,6 +157,13 @@ class GovServiceAgentSettings(BaseSettings):
     sync_feed_url: str = Field(default="", alias="GOV_SERVICE_AGENT_SYNC_FEED_URL")
     sync_feed_token: str = Field(default="", repr=False, alias="GOV_SERVICE_AGENT_SYNC_FEED_TOKEN")
     sync_poll_seconds: int = Field(default=300, ge=1, alias="GOV_SERVICE_AGENT_SYNC_POLL_SECONDS")
+    confluence_base_url: str = Field(default="", alias="GOV_SERVICE_AGENT_CONFLUENCE_BASE_URL")
+    confluence_edition: Literal["cloud", "data_center"] = Field(default="cloud", alias="GOV_SERVICE_AGENT_CONFLUENCE_EDITION")
+    confluence_cloud_id: str = Field(default="", alias="GOV_SERVICE_AGENT_CONFLUENCE_CLOUD_ID")
+    confluence_space_keys: str = Field(default="", alias="GOV_SERVICE_AGENT_CONFLUENCE_SPACE_KEYS")
+    confluence_email: str = Field(default="", alias="GOV_SERVICE_AGENT_CONFLUENCE_EMAIL")
+    confluence_token: str = Field(default="", repr=False, alias="GOV_SERVICE_AGENT_CONFLUENCE_TOKEN")
+    confluence_acl_tokens: str = Field(default="", alias="GOV_SERVICE_AGENT_CONFLUENCE_ACL_TOKENS")
     rocketmq_endpoints: str = Field(default="", alias="GOV_SERVICE_AGENT_ROCKETMQ_ENDPOINTS")
     rocketmq_topic: str = Field(default="knowledge-sync", min_length=1, alias="GOV_SERVICE_AGENT_ROCKETMQ_TOPIC")
     rocketmq_group: str = Field(default="knowledge-indexer", min_length=1, alias="GOV_SERVICE_AGENT_ROCKETMQ_GROUP")

@@ -10,6 +10,7 @@ from threading import Event
 from sqlalchemy import create_engine
 
 from enterprise_kb_agent.core.config import get_settings
+from enterprise_kb_agent.indexing.sync.confluence import ConfluenceError, ConfluenceSource
 from enterprise_kb_agent.indexing.sync.polling import poll_changes
 from enterprise_kb_agent.indexing.sync.transport import consume_one, dispatch_one, rocketmq_client
 from enterprise_kb_agent.storage.repository.sync import SyncRepository
@@ -26,8 +27,16 @@ def main() -> None:
     settings = get_settings()
     if not settings.effective_database_url:
         raise SystemExit("文档同步需要配置 PostgreSQL")
-    if args.poll_once and not settings.sync_feed_url:
-        raise SystemExit("请配置 GOV_SERVICE_AGENT_SYNC_FEED_URL")
+    sources = {}
+    if settings.sync_feed_url:
+        sources["变更接口"] = lambda repo: poll_changes(settings, repo)
+    if settings.confluence_base_url:
+        try:
+            sources["Confluence"] = ConfluenceSource(settings).poll
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+    if args.poll_once and not sources:
+        raise SystemExit("请配置 GOV_SERVICE_AGENT_SYNC_FEED_URL 或 GOV_SERVICE_AGENT_CONFLUENCE_BASE_URL")
     if not args.poll_once and not settings.rocketmq_endpoints:
         raise SystemExit("请配置 GOV_SERVICE_AGENT_ROCKETMQ_ENDPOINTS")
     if not args.poll_once:
@@ -39,13 +48,20 @@ def main() -> None:
     repository = SyncRepository(engine)
     stop = Event()
 
-    def poll():
+    def poll_once(name, fetch) -> bool:
+        try:
+            fetch(repository)
+            return True
+        except ConfluenceError as exc:
+            logger.error("Confluence 同步失败，%s", exc)
+        except Exception as exc:
+            # 校验异常可能含源文档正文，日志只保留类型。
+            logger.error("%s 补拉失败，保留已提交的游标 (%s)", name, type(exc).__name__)
+        return False
+
+    def poll(name, fetch):
         while not stop.is_set():
-            try:
-                poll_changes(settings, repository)
-            except Exception as exc:
-                # 校验异常可能含源文档正文，日志只保留类型。
-                logger.error("变更补拉失败，保留已提交的游标 (%s)", type(exc).__name__)
+            poll_once(name, fetch)
             stop.wait(settings.sync_poll_seconds)
 
     def relay():
@@ -61,16 +77,18 @@ def main() -> None:
 
     try:
         if args.poll_once:
-            poll_changes(settings, repository)
+            failed = [name for name, fetch in sources.items() if not poll_once(name, fetch)]
+            if failed:
+                raise SystemExit("补拉失败的知识源为 " + ", ".join(failed))
             return
         from enterprise_kb_agent.application.factory import create_workflow
 
         workflow = create_workflow(settings)
         try:
-            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="knowledge-sync") as pool:
+            with ThreadPoolExecutor(max_workers=1 + len(sources), thread_name_prefix="knowledge-sync") as pool:
                 pool.submit(relay)
-                if settings.sync_feed_url:
-                    pool.submit(poll)
+                for name, fetch in sources.items():
+                    pool.submit(poll, name, fetch)
                 try:
                     while not stop.is_set():
                         try:

@@ -11,6 +11,20 @@ from enterprise_kb_agent.indexing.changes import fingerprint, source_metadata
 from enterprise_kb_agent.rag.access import normalize_acl_token
 
 
+def source_acl_tokens(tokens: Any) -> list[str]:
+    """外部来源必须显式声明可见范围，不能回退到全员可见。"""
+    if not isinstance(tokens, list) or not tokens:
+        raise ValueError("需显式指定 metadata.acl_tokens，全员可见请使用 ['all']")
+    normalized = set()
+    for item in tokens:
+        token = normalize_acl_token(item) if isinstance(item, str) else ""
+        kind, _, name = token.partition(":")
+        if token != "all" and (kind not in {"user", "group", "dept"} or not name):
+            raise ValueError("无效的 ACL token")
+        normalized.add(token)
+    return sorted(normalized)
+
+
 class DocumentChange(BaseModel):
     """revision 是同一源文档严格递增的序号，删除同样需要新序号。"""
 
@@ -71,18 +85,8 @@ class DocumentChange(BaseModel):
             return self
         if not self.title.strip() or not self.content.strip():
             raise ValueError("更新需要完整的 title 和 content")
-        # 外部来源不能因遗漏或清空 ACL 走旧文档的全员可见默认值。
-        tokens = self.metadata.get("acl_tokens")
-        if not isinstance(tokens, list) or not tokens:
-            raise ValueError("需显式指定 metadata.acl_tokens，全员可见请使用 ['all']")
-        normalized = set()
-        for item in tokens:
-            token = normalize_acl_token(item) if isinstance(item, str) else ""
-            kind, _, name = token.partition(":")
-            if token != "all" and (kind not in {"user", "group", "dept"} or not name):
-                raise ValueError("无效的 ACL token")
-            normalized.add(token)
-        self.metadata = {**source_metadata(self.metadata), "acl_tokens": sorted(normalized)}
+        tokens = source_acl_tokens(self.metadata.get("acl_tokens"))
+        self.metadata = {**source_metadata(self.metadata), "acl_tokens": tokens}
         return self
 
     @property
