@@ -5,7 +5,8 @@ from __future__ import annotations
 from uuid import uuid4
 
 from enterprise_kb_agent.application.evidence_registry import build_evidence_registry
-from enterprise_kb_agent.application.prompts import build_agent_system_prompt
+from enterprise_kb_agent.application.prompts import AGENT_PROMPT_VERSION, build_agent_system_prompt
+from enterprise_kb_agent.application.tools.knowledge import KNOWLEDGE_TOOL_REGISTRY_VERSION
 from enterprise_kb_agent.application.state import GovServiceAgentState
 from enterprise_kb_agent.application.helpers.events import add_event
 from enterprise_kb_agent.memory.evidence import HISTORICAL_ASSISTANT_PREFIX
@@ -108,8 +109,8 @@ class ResponseNodes:
             "agent_final_token_usage": next_state.get("agent_final_token_usage") or {},
             "agent_final_latency_ms": next_state.get("agent_final_latency_ms"),
             "agent_system_prompt": build_agent_system_prompt(next_state),
-            "agent_prompt_version": "enterprise-knowledge-v1",
-            "tool_registry_version": "knowledge-only-v1",
+            "agent_prompt_version": AGENT_PROMPT_VERSION,
+            "tool_registry_version": KNOWLEDGE_TOOL_REGISTRY_VERSION,
             "agent_model_config": agent_model_config(getattr(self, "agent", None)),
             "agent_selected_item_code": next_state.get("agent_selected_item_code") or "",
             "agent_selected_application_id": next_state.get("agent_selected_application_id"),

@@ -4,7 +4,7 @@
 
 ## 核心能力
 
-- Agent 使用 `knowledge_search` 拆分复合问题、按证据覆盖情况迭代检索，并引用当前轮证据。
+- Agent 每次使用 `knowledge_search(query, strategy, modality)` 检索一个子问题，按证据覆盖情况迭代检索，并引用当前轮证据。
 - Milvus 向量召回与 Elasticsearch 关键词召回经 RRF 融合和重排后返回。
 - 支持文档级 ACL、组织维度过滤，以及 PDF、Office、Markdown 和图片入库。
 - PostgreSQL 持久化会话和审计。Langfuse、Ragas 与版本化评测集记录检索和回答表现。
@@ -134,6 +134,13 @@ LANGFUSE_BASE_URL=http://localhost:3000
 生产模式会在启动时检查数据库、Redis、检索后端、模型、鉴权、评测库和队列配置，缺失时直接拒绝启动。
 
 ## 知识库
+
+`knowledge_search` 每次只接收一个 `query`；`strategy` 默认 `hybrid`，`modality` 默认 `auto`。
+复合问题由 Agent 发起多个独立 Tool Call，相互独立的调用可在同一次模型响应中提出；有依赖的查询在获得前次结果后继续。
+每轮最多执行 6 次检索，超限调用返回独立错误结果。并发数由 `GOV_SERVICE_AGENT_MAX_RETRIEVAL_WORKERS` 控制（默认 4）。
+每个调用保留自己的 `call_id`、参数、结果和证据归属，执行器不再合并不同调用。
+图片与 OCR 分支按各自子问题判断；同轮中输入、权限过滤和检索参数相同的底层任务可复用结果。
+旧的 `queries` 数组不再作为工具入参接受，历史调用记录仍可展示和参与评测。
 
 前端“文件库”支持单文件、批量文件和文本入库。默认使用 Chonkie 结构分块，也支持父子分块和层级分块。
 

@@ -112,6 +112,8 @@ class InMemoryAuditStore:
                     "error": result.get("error") or "",
                     "assistant_message_id": assistant_message_id,
                     "result_message_id": result_message_id,
+                    "metadata": {"parallel": bool(result.get("parallel")), "iteration": int(result.get("iteration") or 0)},
+                    "latency_ms": result.get("latency_ms"),
                 }
             )
         final_message_id = append_message("assistant", "output", str(item.get("answer") or ""), visible=True)

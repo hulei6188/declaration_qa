@@ -82,6 +82,33 @@ def test_agent_queries_are_extracted_from_real_knowledge_tool_result():
     ]
 
 
+def test_retrieval_evaluation_reads_single_query_and_historical_batch_calls():
+    trajectory = {"calls": [
+        {"tool_name": "knowledge_search", "status": "success", "arguments": {"query": "年假规则", "strategy": "keyword"}},
+        {"tool_name": "knowledge_search", "status": "not_found", "arguments": {"query": "年假规则", "strategy": "semantic"}},
+        {"tool_name": "knowledge_search", "arguments": {"queries": [{"text": "结转规则"}]}},
+        {"tool_name": "knowledge_search", "arguments": {"query": "原始表达"}, "result": {
+            "data": {"executed_queries": [{"text": "实际查询", "strategy": "hybrid"}]},
+        }},
+    ]}
+
+    assert extract_agent_retrieval_queries(trajectory) == [
+        {"text": "年假规则", "strategy": "keyword", "aspect": "general"},
+        {"text": "年假规则", "strategy": "semantic", "aspect": "general"},
+        {"text": "结转规则", "strategy": "hybrid", "aspect": "general"},
+        {"text": "实际查询", "strategy": "hybrid", "aspect": "general"},
+    ]
+
+
+def test_retrieval_evaluation_excludes_queries_that_were_rejected_or_failed():
+    trajectory = {"calls": [
+        {"tool_name": "knowledge_search", "status": status, "arguments": {"query": "未完成查询"}}
+        for status in ("invalid_arguments", "policy_denied", "call_limit_exceeded", "tool_error")
+    ]}
+
+    assert extract_agent_retrieval_queries(trajectory) == []
+
+
 def test_four_retrieval_variants_use_the_same_frozen_query():
     class FakeEngine:
         def retrieve_variants(self, query, filters, *, top_k, retrieval_plan):

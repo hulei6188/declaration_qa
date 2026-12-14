@@ -549,7 +549,7 @@ export function traceFromAgentRun(run) {
       callId: externalId,
       toolName: String(call.tool_name || 'unknown_tool'),
       arguments: call.arguments || {},
-      iteration: iterationByCall.get(externalId) || 0,
+      iteration: iterationByCall.get(externalId) || Number(call.metadata?.iteration || 0),
       status: toolTraceStatus(call.ok, call.status),
       ok: Boolean(call.ok),
       latencyMs: numberOrNull(call.latency_ms),

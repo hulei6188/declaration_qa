@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime, timezone
 from time import perf_counter
 from typing import Any
 from uuid import uuid4
+
+from pydantic import ValidationError
 
 from enterprise_kb_agent.application.agent import accumulated_knowledge_queries
 from enterprise_kb_agent.application.evidence_registry import build_evidence_registry
@@ -17,8 +21,12 @@ from enterprise_kb_agent.application.tool_policy import (
     partition_tool_calls,
 )
 from enterprise_kb_agent.application.tools import ToolExecutionContext, ToolExecutionResult
-from enterprise_kb_agent.application.tools.knowledge import KnowledgeSearchInput
+from enterprise_kb_agent.application.tools.knowledge import (
+    KnowledgeSearchInput,
+    MAX_KNOWLEDGE_CALLS_PER_ITERATION,
+)
 from enterprise_kb_agent.application.helpers.events import add_event
+from enterprise_kb_agent.application.helpers.retrieval_cache import RetrievalCallCache
 from enterprise_kb_agent.application.helpers.retrieval_sources import merge_accumulated_source_payloads
 from enterprise_kb_agent.application.helpers.text_safety import mask_sensitive_text
 from enterprise_kb_agent.observability.performance import log_performance, performance_stage
@@ -305,13 +313,19 @@ class AgentRuntimeNodes:
         results = list(next_state.get("tool_results") or [])
         signatures = list(next_state.get("agent_call_signatures") or [])
         calls = list(next_state.get("agent_pending_tool_calls") or [])
+        executable_calls = calls[:MAX_KNOWLEDGE_CALLS_PER_ITERATION]
+        workers = min(self.max_retrieval_workers, len(executable_calls))
+        parallel = workers > 1
+        retrieval_cache = RetrievalCallCache() if len(executable_calls) > 1 else None
 
         with observation(
             "agent.tool_wave",
             input={
                 "call_count": len(calls),
                 "tools": [str(call.get("name") or "") for call in calls],
-                "parallel": len(calls) > 1,
+                "parallel": parallel,
+                "max_workers": workers,
+                "call_limit": MAX_KNOWLEDGE_CALLS_PER_ITERATION,
             },
             metadata={
                 "langfuse_trace_id": str(next_state.get("langfuse_trace_id") or ""),
@@ -321,7 +335,29 @@ class AgentRuntimeNodes:
             },
             trace_id=str(next_state.get("langfuse_trace_id") or ""),
         ) as wave_span:
-            execution_outputs = [(call, *self._execute_agent_tool_call(call, next_state)) for call in calls]
+            if parallel:
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="knowledge-tools") as executor:
+                    futures = [
+                        executor.submit(
+                            copy_context().run,
+                            self._execute_agent_tool_call,
+                            call,
+                            next_state,
+                            retrieval_cache=retrieval_cache,
+                        )
+                        for call in executable_calls
+                    ]
+                    # 固定按模型调用顺序收集，完成先后不改变消息和引用顺序。
+                    execution_outputs = [(call, *future.result()) for call, future in zip(executable_calls, futures)]
+            else:
+                execution_outputs = [
+                    (call, *self._execute_agent_tool_call(call, next_state, retrieval_cache=retrieval_cache))
+                    for call in executable_calls
+                ]
+            execution_outputs.extend(
+                (call, *self._execute_agent_tool_call(call, next_state, call_limit_exceeded=True))
+                for call in calls[MAX_KNOWLEDGE_CALLS_PER_ITERATION:]
+            )
             wave_span.update(
                 output={
                     "call_count": len(execution_outputs),
@@ -338,9 +374,11 @@ class AgentRuntimeNodes:
                 }
             )
         for call, payload, signature in execution_outputs:
+            payload["parallel"] = parallel and payload.get("status") != "call_limit_exceeded"
+            payload["iteration"] = int(next_state.get("agent_iteration") or 0)
             results.append(payload)
             append_tool_message(next_state, call, payload)
-            if payload.get("status") not in {"policy_denied", "invalid_arguments"}:
+            if payload.get("status") in {"success", "not_found"}:
                 signatures.append(signature)
             add_event(
                 next_state,
@@ -351,7 +389,7 @@ class AgentRuntimeNodes:
                     "ok": payload["ok"],
                     "status": payload["status"],
                     "latency_ms": payload.get("latency_ms"),
-                    "parallel": len(calls) > 1,
+                    "parallel": payload["parallel"],
                 },
             )
         next_state["tool_results"] = results
@@ -363,6 +401,9 @@ class AgentRuntimeNodes:
         self,
         call: dict[str, Any],
         state: GovServiceAgentState,
+        *,
+        retrieval_cache: RetrievalCallCache | None = None,
+        call_limit_exceeded: bool = False,
     ) -> tuple[dict[str, Any], str]:
         """执行单个已规划工具调用。"""
         started_at = datetime.now(timezone.utc)
@@ -379,6 +420,7 @@ class AgentRuntimeNodes:
                 "state": state,
                 "tool_call_origin": str(call.get("origin") or "agent"),
                 "tool_call_id": str(call.get("id") or name),
+                "retrieval_cache": retrieval_cache,
             },
         )
         call_id = str(call.get("id") or name)
@@ -400,7 +442,15 @@ class AgentRuntimeNodes:
             },
             trace_id=trace_id,
         ) as tool_span:
-            if name not in allowed_tool_names(state.get("route_decision")):
+            if call_limit_exceeded:
+                result = ToolExecutionResult(
+                    tool_name=name,
+                    call_id=call_id,
+                    ok=False,
+                    status="call_limit_exceeded",
+                    error=f"每轮最多执行 {MAX_KNOWLEDGE_CALLS_PER_ITERATION} 次知识检索；请在需要时于下一轮重试。",
+                )
+            elif name not in allowed_tool_names(state.get("route_decision")):
                 result = ToolExecutionResult(
                     tool_name=name,
                     call_id=call_id,
@@ -460,24 +510,80 @@ class AgentRuntimeNodes:
     def agent_observe(self, state: GovServiceAgentState) -> GovServiceAgentState:
         """合并当前轮的检索结果和来源证据。"""
         next_state = dict(state)
-        for result in next_state.get("tool_results") or []:
-            if not isinstance(result, dict) or result.get("tool_name") != "knowledge_search" or not result.get("ok"):
-                continue
-            data = result.get("data") or {}
+        results = [
+            result for result in next_state.get("tool_results") or []
+            if isinstance(result, dict) and result.get("tool_name") == "knowledge_search"
+        ]
+        retrieved_results = [result for result in results if result.get("ok") or result.get("status") == "not_found"]
+        if retrieved_results:
+            data = retrieved_results[-1].get("data") or {}
             next_state["retrieved_sources"] = merge_accumulated_source_payloads(
-                [*(next_state.get("retrieved_sources") or []), *(data.get("sources") or [])],
+                [source for result in retrieved_results for source in (result.get("data") or {}).get("sources") or []],
                 min_per_query=int(getattr(self, "min_sources_per_query", 2) or 0),
                 max_sources=int(getattr(self, "max_accumulated_sources", 48) or 48),
             )
-            next_state["rag_status"] = dict(data.get("rag_status") or {})
             next_state["retrieval_filter"] = dict(data.get("retrieval_filter") or {})
-            next_state["retrieval_queries"] = accumulated_knowledge_queries(next_state.get("tool_results") or [])
+            next_state["retrieval_queries"] = accumulated_knowledge_queries(results)
+            call_statuses = [
+                {
+                    "call_id": result.get("call_id") or "",
+                    "status": result.get("status") or "",
+                    "requested_query": (result.get("data") or {}).get("requested_query") or {},
+                    "search_round": (result.get("data") or {}).get("search_round"),
+                    "rag_status": (result.get("data") or {}).get("rag_status") or {},
+                }
+                for result in results
+            ]
+            next_state["rag_status"] = {
+                **dict(data.get("rag_status") or {}),
+                "calls": call_statuses,
+                "call_count": len(results),
+                "source_count": len(next_state["retrieved_sources"]),
+                "final_source_count": len(next_state["retrieved_sources"]),
+            }
+            if len(retrieved_results) > 1:
+                requested_modalities = {
+                    (result.get("data") or {}).get("requested_modality") or "auto"
+                    for result in retrieved_results
+                }
+                query_modalities = list(dict.fromkeys(
+                    mode for item in call_statuses for mode in item["rag_status"].get("query_modalities") or []
+                ))
+                requested_modality = next(iter(requested_modalities)) if len(requested_modalities) == 1 else "mixed"
+                effective_modality = "image_and_text" if "image" in query_modalities else "text_only"
+                next_state["rag_status"].update(
+                    query=str(next_state.get("frozen_knowledge_query") or next_state.get("query") or ""),
+                    rewrite_query="\n".join(query["text"] for query in next_state["retrieval_queries"]),
+                    query_count=sum(int(item["rag_status"].get("query_count") or 0) for item in call_statuses),
+                    original_query_count=sum(int(item["rag_status"].get("original_query_count") or 0) for item in call_statuses),
+                    deduped_query_count=sum(int(item["rag_status"].get("deduped_query_count") or 0) for item in call_statuses),
+                    queries=[
+                        {**query, "call_id": item["call_id"]}
+                        for item in call_statuses for query in item["rag_status"].get("queries") or []
+                    ],
+                    retrieval_mode="independent_tool_calls",
+                    requested_modality=requested_modality,
+                    effective_modality=effective_modality,
+                    query_modalities=query_modalities,
+                    modality_route={
+                        "requested": requested_modality,
+                        "effective": effective_modality,
+                        "image_retrieval_enabled": "image" in query_modalities,
+                        "reason": "per_call_routing",
+                    },
+                )
             next_state["agent_query_plan"] = {
-                "requested_queries": list(data.get("requested_queries") or []),
+                "requested_queries": [
+                    dict((result.get("data") or {}).get("requested_query") or {})
+                    for result in retrieved_results
+                ],
                 "executed_queries": next_state["retrieval_queries"],
                 "search_round": int(data.get("search_round") or 1),
                 "accumulated_query_count": len(next_state["retrieval_queries"]),
                 "query_isolation": data.get("query_isolation") or "",
+                "requested_modality": next_state["rag_status"].get("requested_modality") or "auto",
+                "effective_modality": next_state["rag_status"].get("effective_modality") or "text_only",
+                "calls": call_statuses,
             }
         next_state["active_evidence_registry"] = build_evidence_registry(
             next_state.get("retrieved_sources") or [],
@@ -493,7 +599,7 @@ class AgentRuntimeNodes:
                 ],
                 "attempted_call_signatures": list(next_state.get("agent_call_signatures") or []),
                 "sufficiency": "evidence_available"
-                if next_state.get("retrieved_sources") or next_state.get("tool_results")
+                if any(next_state["active_evidence_registry"].values())
                 else "insufficient",
             }
         )
@@ -513,40 +619,36 @@ class AgentRuntimeNodes:
         request: KnowledgeSearchInput,
         context: ToolExecutionContext,
     ) -> dict[str, Any]:
-        """执行 Agent 本轮生成的查询计划并统一重排本轮候选。"""
+        """检索当前调用的单个问题，独立重排并标记证据归属。"""
         state = dict(context.metadata.get("state") or {})
-        search_round = 1 + sum(
-            1
-            for item in (state.get("tool_results") or [])
-            if isinstance(item, dict) and item.get("tool_name") == "knowledge_search"
+        # 保留原始输入判断纯图片请求，子问题的通道选择由当前 query 决定。
+        original_user_query = normalize_text(
+            mask_sensitive_text(context.original_query or state.get("normalized_query") or state.get("query") or "")
         )
-        retrieval_queries: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for index, query in enumerate(request.queries, start=1):
-            text = normalize_text(mask_sensitive_text(query.text))
-            if not text or text in seen:
-                continue
-            seen.add(text)
-            retrieval_queries.append(
-                {
-                    "id": f"agent_q{index}",
-                    "text": text,
-                    "strategy": query.strategy,
-                    "top_k": int(getattr(self.rag_engine, "rerank_top_n_per_query", 12) or 12),
-                }
-            )
-        rerank_query = "\n".join(item["text"] for item in retrieval_queries)
+        search_round = max(1, int(state.get("agent_iteration") or 1))
+        call_id = str(context.metadata.get("tool_call_id") or uuid4().hex)
+        rerank_query = normalize_text(mask_sensitive_text(request.query))
+        retrieval_queries = [{
+            "id": f"{call_id}:query",
+            "call_id": call_id,
+            "text": rerank_query,
+            "strategy": request.strategy,
+            "top_k": int(getattr(self.rag_engine, "rerank_top_n_per_query", 12) or 12),
+        }]
         isolated_state = {
             **state,
             "query": rerank_query,
             "normalized_query": rerank_query,
             "retrieval_query": rerank_query,
             "frozen_knowledge_query": rerank_query,
+            "original_user_query": original_user_query,
             "route": ROUTE_KNOWLEDGE_RETRIEVAL,
             "business_snapshot": None,
             "tool_results": [],
             "retrieval_chain": KNOWLEDGE_RETRIEVAL_CHAIN,
             "retrieval_queries": retrieval_queries,
+            "knowledge_search_modality": request.modality,
+            "knowledge_search_call_id": call_id,
             "knowledge_search_round": search_round,
         }
         acl_enabled = bool(getattr(self, "acl_enabled", False))
@@ -561,8 +663,13 @@ class AgentRuntimeNodes:
             "knowledge_search.retrieve",
             query_count=len(retrieval_queries),
             search_round=search_round,
+            modality=request.modality,
         ):
-            result = self.multi_retrieve(isolated_state, filters)
+            result = self.multi_retrieve(
+                isolated_state,
+                filters,
+                retrieval_cache=context.metadata.get("retrieval_cache"),
+            )
         current_payloads = [source.payload() for source in result.sources]
         final_sources = merge_accumulated_source_payloads(
             current_payloads,
@@ -580,87 +687,46 @@ class AgentRuntimeNodes:
             "rag_status": rag_status,
             "retrieval_filter": result.filter,
             "executed_queries": retrieval_queries,
+            "call_id": call_id,
+            "requested_modality": request.modality,
             "search_round": search_round,
             "accumulated_query_count": len(accumulated_knowledge_queries(state.get("tool_results") or [])) + len(retrieval_queries),
         }
 
 
+def is_structured_form_submission(state: dict[str, Any]) -> bool:
+    """判断当前轮次是否来自前端受控表单，而不是聊天框自然语言。"""
+    submission = state.get("form_submission")
+    return isinstance(submission, dict) and bool(str(submission.get("field_name") or "").strip())
+
+
 def tool_call_signature(name: str, arguments: dict[str, Any]) -> str:
     if name == "knowledge_search":
-        queries = []
-        for query in arguments.get("queries") or []:
-            if not isinstance(query, dict):
-                continue
-            queries.append(
-                {
-                    "text": normalize_text(str(query.get("text") or "")),
-                    "strategy": str(query.get("strategy") or "hybrid"),
-                }
-            )
-        queries.sort(key=lambda item: (item["text"], item["strategy"]))
-        return f"{name}:{json.dumps(queries, ensure_ascii=False, sort_keys=True)}"
+        try:
+            arguments = KnowledgeSearchInput.model_validate(arguments).model_dump()
+        except ValidationError:
+            # 无效参数仍交给 Registry 返回错误，不能与合法调用产生相同签名。
+            pass
     return f"{name}:{json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)}"
 
 
 def unique_new_tool_calls(calls: list[dict[str, Any]], *, existing_signatures: set[str]) -> list[dict[str, Any]]:
+    """保留本轮各调用标识，只过滤此前已完成的相同请求以阻止空转。"""
     output = []
-    seen = set(existing_signatures)
-    normalized_calls = coalesce_knowledge_search_calls(calls)
-    for call in normalized_calls:
+    for call in calls:
         name = str(call.get("name") or "").strip()
         arguments = dict(call.get("arguments") or {})
         signature = tool_call_signature(name, arguments)
-        if not name or signature in seen:
+        if not name or signature in existing_signatures:
             continue
-        seen.add(signature)
         output.append(
             {
-                "id": str(call.get("id") or name),
+                "id": str(call.get("id") or uuid4().hex),
                 "name": name,
                 "arguments": arguments,
                 "origin": str(call.get("origin") or "agent"),
             }
         )
-    return output
-
-
-def coalesce_knowledge_search_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """将同一 Agent 决策中的多次知识检索合并为一个受控查询批次。"""
-    output: list[dict[str, Any]] = []
-    knowledge_call: dict[str, Any] | None = None
-    knowledge_index = -1
-    seen_queries: set[tuple[str, str]] = set()
-    merged_queries: list[dict[str, Any]] = []
-    for call in calls:
-        if str(call.get("name") or "").strip() != "knowledge_search":
-            output.append(call)
-            continue
-        if knowledge_call is None:
-            knowledge_call = dict(call)
-            knowledge_index = len(output)
-            output.append(knowledge_call)
-        for query in dict(call.get("arguments") or {}).get("queries") or []:
-            if len(merged_queries) >= 6:
-                break
-            if not isinstance(query, dict):
-                continue
-            normalized = {
-                "text": normalize_text(str(query.get("text") or "")),
-                "strategy": str(query.get("strategy") or "hybrid"),
-            }
-            signature = (normalized["text"], normalized["strategy"])
-            if not normalized["text"] or signature in seen_queries:
-                continue
-            seen_queries.add(signature)
-            merged_queries.append(normalized)
-    if knowledge_call is not None:
-        if merged_queries:
-            output[knowledge_index] = {
-                **knowledge_call,
-                "arguments": {"queries": merged_queries},
-            }
-        else:
-            output.pop(knowledge_index)
     return output
 
 
@@ -688,12 +754,15 @@ def audit_tool_arguments(name: str, arguments: dict[str, Any]) -> dict[str, Any]
     if name != "knowledge_search":
         return {}
     output = dict(arguments)
+    if "query" in output:
+        output["query"] = mask_sensitive_text(str(output["query"] or ""))
     queries = []
     for query in output.get("queries") or []:
         if not isinstance(query, dict):
             continue
         queries.append({**query, "text": mask_sensitive_text(str(query.get("text") or ""))})
-    output["queries"] = queries
+    if "queries" in output:
+        output["queries"] = queries
     return output
 
 

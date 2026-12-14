@@ -656,7 +656,12 @@ def _insert_tool_call(
             "latency_ms": _nullable_int((result or {}).get("latency_ms")),
             "started_at": (result or {}).get("started_at"),
             "completed_at": (result or {}).get("completed_at"),
-            "metadata": {"audit_uid": audit_uid, "result_truncated": bool(compact_result.get("truncated"))},
+            "metadata": {
+                "audit_uid": audit_uid,
+                "result_truncated": bool(compact_result.get("truncated")),
+                "parallel": bool((result or {}).get("parallel")),
+                "iteration": int((result or {}).get("iteration") or 0),
+            },
         },
     ).mappings().one()
     return int(row["id"]), tool_call_uid

@@ -103,7 +103,7 @@ def corpus_workflow():
 def searched_files(workflow: GovServiceAgentWorkflow, query: str, user_id: int) -> set[str]:
     state = workflow._initial_state(ChatRequest(query=query, user_id=user_id))
     result = workflow.execute_knowledge_search(
-        KnowledgeSearchInput(queries=[{"text": query}]),
+        KnowledgeSearchInput(query=query),
         ToolExecutionContext(user_id=user_id, metadata={"state": state}),
     )
     return {source["doc_id"] for source in result["sources"]}

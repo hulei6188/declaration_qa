@@ -36,6 +36,7 @@ def normalize_agent_run(run: dict[str, Any] | None, *, turn_index: int = 0) -> d
             {
                 "turn_index": turn_index,
                 "sequence_no": int(call.get("sequence_no") or 0),
+                "call_id": str(call.get("external_call_id") or call.get("call_id") or call.get("tool_call_id") or ""),
                 "tool_name": str(call.get("tool_name") or ""),
                 "arguments": dict(call.get("arguments") or {}),
                 "status": str(call.get("status") or ""),

@@ -93,6 +93,7 @@ class ToolCallingAgent:
             "conversation_memory": state.get("conversation_memory") or {},
             "working_memory": state.get("working_memory") or {},
             "dialog_task": state.get("dialog_task") or {},
+            "has_query_image": bool(state.get("query_image")),
             "query_image_ocr_text": str(state.get("query_image_ocr_text") or "")[:4000],
             "evidence_registry": evidence_registry,
             "trusted_business_evidence": format_tool_result_payload(state.get("tool_results") or []),
@@ -269,24 +270,32 @@ def build_agent_human_message(
 
 
 def accumulated_knowledge_queries(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """按首次出现顺序汇总历次知识检索实际执行的查询。"""
+    """按调用标识汇总历次实际查询，保留相同文本的不同检索策略。"""
     output: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, int, str, str]] = set()
     for result in results:
-        if not isinstance(result, dict) or result.get("tool_name") != "knowledge_search" or not result.get("ok"):
+        if not isinstance(result, dict) or result.get("tool_name") != "knowledge_search":
+            continue
+        if not result.get("ok") and result.get("status") != "not_found":
             continue
         data = result.get("data") if isinstance(result.get("data"), dict) else {}
         for query in data.get("executed_queries") or []:
             if not isinstance(query, dict):
                 continue
             text = " ".join(str(query.get("text") or "").split())
-            if not text or text in seen:
+            call_id = str(result.get("call_id") or query.get("call_id") or "")
+            search_round = int(data.get("search_round") or 0)
+            strategy = str(query.get("strategy") or "hybrid")
+            signature = (call_id, search_round, text, strategy)
+            if not text or signature in seen:
                 continue
-            seen.add(text)
+            seen.add(signature)
             output.append(
                 {
                     "text": text,
-                    "strategy": str(query.get("strategy") or "hybrid"),
+                    "strategy": strategy,
+                    "call_id": call_id,
+                    "search_round": search_round,
                 }
             )
     return output

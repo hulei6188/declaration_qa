@@ -29,6 +29,8 @@ from enterprise_kb_agent.api.schemas import DocumentVersionRequest
 from enterprise_kb_agent.api.server.runtime import evaluation_queue, index_job_store, index_queue, settings, workflow
 from enterprise_kb_agent.application.evals.candidates import mine_candidates
 from enterprise_kb_agent.application.evals.comparison import compare_runs
+from enterprise_kb_agent.application.prompts import AGENT_PROMPT_VERSION
+from enterprise_kb_agent.application.tools.knowledge import KNOWLEDGE_TOOL_REGISTRY_VERSION
 
 
 def register_evaluation_routes(app):
@@ -378,6 +380,6 @@ def runtime_snapshot() -> dict:
         "rerank_top_n_per_query": settings.rerank_top_n_per_query,
         "agent_max_iterations": settings.agent_max_iterations,
         "knowledge_revision": revision,
-        "prompt_version": "single-agent-tool-loop-v1",
-        "tool_registry_version": "tool-registry-v1",
+        "prompt_version": AGENT_PROMPT_VERSION,
+        "tool_registry_version": KNOWLEDGE_TOOL_REGISTRY_VERSION,
     }

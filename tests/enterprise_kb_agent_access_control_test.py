@@ -290,7 +290,7 @@ def knowledge_workflow(*, acl_enabled: bool) -> GovServiceAgentWorkflow:
 def search_doc_ids(workflow: GovServiceAgentWorkflow, request: ChatRequest, **invoke_kwargs) -> tuple[set[str], dict]:
     state = workflow._initial_state(request, **invoke_kwargs)
     result = workflow.execute_knowledge_search(
-        KnowledgeSearchInput(queries=[{"text": QUERY}]),
+        KnowledgeSearchInput(query=QUERY),
         ToolExecutionContext(user_id=request.user_id, metadata={"state": state}),
     )
     return {source["doc_id"] for source in result["sources"]}, result

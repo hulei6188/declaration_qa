@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from enterprise_kb_agent.api.schemas import ChatRequest
+import pytest
+
+from enterprise_kb_agent.api.schemas import ChatImagePayload, ChatRequest
+from enterprise_kb_agent.application.nodes.agent_runtime import tool_call_signature, unique_new_tool_calls
 from enterprise_kb_agent.application.tools import (
     KnowledgeSearchTool,
     ToolRegistry,
@@ -108,7 +111,7 @@ def tool_call(call_id, name, arguments=None):
 
 
 def knowledge_arguments(text):
-    return {"queries": [{"text": text, "strategy": "hybrid"}]}
+    return {"query": text, "strategy": "hybrid"}
 
 
 def test_model_error_returns_service_failure_instead_of_raw_evidence():
@@ -124,19 +127,133 @@ def test_model_error_returns_service_failure_instead_of_raw_evidence():
     assert raw_evidence not in decision.final_answer
 
 
-def test_knowledge_tool_schema_requires_structured_agent_queries():
+def test_knowledge_tool_schema_requires_one_query():
     registry = ToolRegistry()
     registry.register(KnowledgeSearchTool(lambda request, context: {"sources": [], "executed_queries": []}))
 
     parameters = registry.definitions()[0]["function"]["parameters"]
 
-    assert set(parameters["properties"]) == {"queries"}
-    assert "queries" in parameters["properties"]
+    assert set(parameters["properties"]) == {"query", "strategy", "modality"}
+    assert parameters["required"] == ["query"]
+    assert parameters["properties"]["query"]["type"] == "string"
+    assert parameters["properties"]["modality"]["default"] == "auto"
+    assert parameters["properties"]["modality"]["enum"] == ["auto", "image_and_text", "text_only"]
     assert "query_focus" not in parameters["properties"]
     assert "evidence_refs" not in parameters["properties"]
     assert "chunk_ids" not in parameters["properties"]
     assert "user_id" not in parameters["properties"]
     assert "top_k" not in parameters["properties"]
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [
+        ["text_only"],
+        ["text_only", "text_only"],
+        ["text_only", "auto"],
+        ["text_only", "image_and_text"],
+        ["image_and_text", "auto", "text_only"],
+    ],
+)
+def test_knowledge_calls_preserve_each_call_id_and_modality(modes):
+    calls = [
+        tool_call(str(i), "knowledge_search", {**knowledge_arguments("材料补正"), "modality": mode})
+        for i, mode in enumerate(modes)
+    ]
+    planned = unique_new_tool_calls(calls, existing_signatures=set())
+    assert len(planned) == len(calls)
+    assert [call["id"] for call in planned] == [call["id"] for call in calls]
+    assert [call["arguments"] for call in planned] == [call["arguments"] for call in calls]
+
+
+def test_repeating_a_query_with_a_different_modality_is_allowed():
+    arguments = knowledge_arguments("材料补正")
+    previous = {tool_call_signature("knowledge_search", arguments)}
+    for mode in ("auto", "text_only", "image_and_text"):
+        call = tool_call("retry", "knowledge_search", {**arguments, "modality": mode})
+        assert bool(unique_new_tool_calls([call], existing_signatures=previous)) == (mode != "auto")
+
+
+@pytest.mark.parametrize(
+    "question, text_present, expected_image_text, reason",
+    [
+        ("材料补正手续", True, None, "agent_requested_text_only"),
+        ("看图，接下来要做什么？", True, None, "agent_requested_text_only"),
+        ("", True, "", "server_fallback_image_only"),
+        ("识别附件", False, "", "server_fallback_image_only"),
+    ],
+)
+def test_agent_routes_each_query_independently_and_preserves_image_only_fallback(tmp_path, question, text_present, expected_image_text, reason):
+    class ImageRag(CapturingKnowledgeRag):
+        def __init__(self):
+            super().__init__()
+            self.image_texts = []
+
+        def retrieve_image(self, image_path, text, filters, *, top_k, retrieval_plan):
+            self.image_texts.append(text)
+            return self.result
+
+        def retrieve_many(self, queries, filters, *, retrieval_plan):
+            return [self.retrieve(q["text"], filters, top_k=q["top_k"], retrieval_plan=retrieval_plan) for q in queries]
+
+    class Ocr:
+        def extract_text(self, **kwargs):
+            return "材料补正 重新提交"
+
+    def decide(state, definitions):
+        if state.get("tool_results"):
+            return AgentDecision("finish", final_answer="已找到相关材料。[证据1]")
+        arguments = {**knowledge_arguments("材料补正流程"), "modality": "text_only"}
+        return AgentDecision("tools", [tool_call("search", "knowledge_search", arguments)])
+
+    path = tmp_path / "query.png"
+    path.write_bytes(b"image")
+    rag = ImageRag()
+    workflow = GovServiceAgentWorkflow(rag_engine=rag, agent=ScriptedAgent(decide), query_image_ocr_client=Ocr())
+    response = workflow.invoke(ChatRequest(
+        query=question, query_image=ChatImagePayload(file_path=str(path), text_present=text_present),
+    ))
+    assert response.tool_results[0]["arguments"]["modality"] == "text_only"
+    assert response.agent_query_plan["requested_modality"] == "text_only"
+    assert response.agent_query_plan["effective_modality"] == ("text_only" if expected_image_text is None else "image_and_text")
+    assert response.rag_status["modality_route"]["reason"] == reason
+    assert [call["query"] for call in rag.calls] == ["材料补正流程", "材料补正 重新提交"]
+    assert rag.image_texts == ([] if expected_image_text is None else [expected_image_text])
+    assert workflow.audit_store.get(response.audit_id)["rag_status"]["modality_route"] == response.rag_status["modality_route"]
+
+
+def test_empty_search_records_its_route_and_can_retry_with_the_same_text_and_image():
+    class RetryRag(CapturingKnowledgeRag):
+        def __init__(self):
+            super().__init__()
+            self.image_texts = []
+
+        def retrieve(self, query, filters, *, top_k, retrieval_plan):
+            return RetrievalResult([], dict(filters), {})
+
+        def retrieve_image(self, image_path, text, filters, *, top_k, retrieval_plan):
+            self.image_texts.append(text)
+            return self.result
+
+    def decide(state, definitions):
+        previous = state.get("tool_results") or []
+        if len(previous) == 2:
+            return AgentDecision("finish", final_answer="已找到相关材料。[证据1]")
+        if previous:
+            assert previous[0]["status"] == "not_found"
+            assert state["agent_query_plan"]["effective_modality"] == "text_only"
+            assert state["agent_query_plan"]["executed_queries"][0]["text"] == "材料补正"
+            assert state["working_memory"]["sufficiency"] == "insufficient"
+        mode = "image_and_text" if previous else "text_only"
+        arguments = {**knowledge_arguments("材料补正"), "modality": mode}
+        return AgentDecision("tools", [tool_call(mode, "knowledge_search", arguments)])
+
+    rag = RetryRag()
+    workflow = GovServiceAgentWorkflow(rag_engine=rag, agent=ScriptedAgent(decide))
+    response = workflow.invoke(ChatRequest(query="如何补正材料？", query_image=ChatImagePayload(file_path="query.png")))
+    assert [item["status"] for item in response.tool_results] == ["not_found", "success"]
+    assert response.agent_query_plan["effective_modality"] == "image_and_text"
+    assert rag.image_texts == ["材料补正"]
 
 
 def test_single_agent_replays_assistant_and_tool_messages_by_call_id():
@@ -279,9 +396,7 @@ def test_agent_final_response_is_used_without_separate_answer_generation():
                             "id": "knowledge",
                             "name": "knowledge_search",
                             "arguments": {
-                                "queries": [
-                                        {"text": "健康证申请材料", "strategy": "hybrid"}
-                                ]
+                                "query": "健康证申请材料", "strategy": "hybrid"
                             },
                         }
                     ],

@@ -37,7 +37,7 @@ class KnowledgeScriptAgent:
             [{
                 "id": "kb-search",
                 "name": "knowledge_search",
-                "arguments": {"queries": [{"text": "发布前完成代码评审"}]},
+                "arguments": {"query": "发布前完成代码评审"},
             }],
         )
 
@@ -48,6 +48,7 @@ def release_workflow():
         id="internal-release",
         title="发布流程与代码评审",
         content="发布前必须完成代码评审，然后运行自动化检查。",
+        metadata={"chunking_strategy": "parent_child"},  # 内存测试直接入库，不经过文档解析流水线。
         region_code="340000",
         policy_version="2025",
     ))
@@ -75,6 +76,9 @@ def test_agentic_workflow_records_knowledge_evidence():
     response = workflow.invoke(ChatRequest(query="发布前完成哪些代码评审？"))
 
     assert response.route == "knowledge"
+    assert response.rag_status["requested_modality"] == "auto"
+    assert response.rag_status["effective_modality"] == "text_only"
+    assert response.rag_status["query_modalities"] == ["text"]
     assert [result["tool_name"] for result in response.tool_results] == ["knowledge_search"]
     assert "代码评审" in response.answer
     audit = workflow.audit_store.get(response.audit_id)

@@ -19,8 +19,17 @@ def extract_agent_retrieval_queries(trajectory: dict[str, Any]) -> list[dict[str
     for call in trajectory.get("calls") or []:
         if str(call.get("tool_name") or "") != "knowledge_search":
             continue
+        if call.get("status") in {"invalid_arguments", "policy_denied", "call_limit_exceeded", "tool_error"}:
+            continue
         result = call.get("result") or {}
-        raw_queries = result.get("executed_queries") or (call.get("arguments") or {}).get("queries") or []
+        result = result.get("data") if isinstance(result.get("data"), dict) else result
+        arguments = call.get("arguments") or {}
+        raw_queries = result.get("executed_queries") or []
+        if not raw_queries and arguments.get("query"):
+            raw_queries = [{"text": arguments["query"], "strategy": arguments.get("strategy") or "hybrid"}]
+        if not raw_queries:
+            # 兼容历史轨迹中的批量工具参数。
+            raw_queries = arguments.get("queries") or []
         for raw in raw_queries:
             if not isinstance(raw, dict):
                 continue
@@ -42,7 +51,9 @@ def extract_retrieval_filter(trajectory: dict[str, Any]) -> dict[str, Any]:
     for call in trajectory.get("calls") or []:
         if str(call.get("tool_name") or "") != "knowledge_search":
             continue
-        retrieval_filter = (call.get("result") or {}).get("retrieval_filter")
+        result = call.get("result") or {}
+        result = result.get("data") if isinstance(result.get("data"), dict) else result
+        retrieval_filter = result.get("retrieval_filter")
         if isinstance(retrieval_filter, dict):
             return dict(retrieval_filter)
     return {}

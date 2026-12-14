@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from enterprise_kb_agent.application.tools.knowledge import MAX_KNOWLEDGE_CALLS_PER_ITERATION
+
+
+AGENT_PROMPT_VERSION = "enterprise-knowledge-v2"
+
 
 BASE_AGENT_SYSTEM_PROMPT = """你是企业知识库问答助手，协助员工查询内部制度、工程规范、操作手册和业务口径。
 
@@ -19,10 +24,15 @@ def build_agent_system_prompt(state: dict[str, Any]) -> str:
     """根据路由添加知识检索或普通对话约束。"""
     route = state.get("route_decision") or {}
     if route.get("domain") == "knowledge":
-        return BASE_AGENT_SYSTEM_PROMPT + """
+        return BASE_AGENT_SYSTEM_PROMPT + f"""
 
-使用 knowledge_search 获取当前可访问的证据。该工具只接收 queries。
-简单问题生成一路检索，复合问题按证据需求拆分。缺少依据时可以改写查询继续检索。
+使用 knowledge_search 获取当前可访问的证据。每次调用只传一个完整、独立的 query，可选 strategy 和 modality。
+简单问题调用一次；复合问题按证据需求拆成多次调用。独立子问题可以在同一轮发起，最多 {MAX_KNOWLEDGE_CALLS_PER_ITERATION} 次。
+依赖前一次检索结果的问题，收到结果后再发起下一次调用。缺少依据时可以改写 query 继续检索。
+每次调用的 query 要保留该子问题所需的图片指代，strategy 和 modality 只作用于该次调用。
+modality 默认用 auto。没有上传图片或不确定是否需要原图时，保留默认值。
+当问题依赖上传图片中的布局、箭头、按钮位置或图表关系时，选 image_and_text。
+图片无关或仅凭文字和 OCR 就足够检索时，选 text_only。服务端按当前 query 判断是否检索 OCR 文本，并为纯图片和明确看图的子问题保留原图检索。
 收到充分证据后结束检索并回答。证据不足时说明当前可访问资料未提供相关信息。"""
     return BASE_AGENT_SYSTEM_PROMPT + """
 

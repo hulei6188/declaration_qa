@@ -11,6 +11,7 @@ class GovServiceAgentState(TypedDict, total=False):
     session_id: str
     query: str
     normalized_query: str
+    original_user_query: str
     query_image: dict[str, Any] | None
     query_image_ocr_text: str
     query_image_ocr_status: dict[str, Any]
@@ -62,6 +63,9 @@ class GovServiceAgentState(TypedDict, total=False):
     retrieval_query: str
     rag_query: str
     retrieval_queries: list[dict[str, Any]]
+    knowledge_search_modality: str
+    knowledge_search_call_id: str
+    knowledge_search_round: int
 
     business_snapshot: dict[str, Any] | None
 

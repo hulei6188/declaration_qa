@@ -672,26 +672,30 @@ class BaseRAGEngine:
             fused_hits = rrf_fuse(weighted_hit_lists, rrf_k=60) if weighted_hit_lists else []
             span.update(output={"fused_count": len(fused_hits), "sources": retrieved_source_summary(fused_hits)})
         rerank_top_n = self._rerank_top_n(top_k)
+        rerank_candidate_limit = min(100, max(rerank_top_n * 4, 20))
+        rerank_candidates = fused_hits[:rerank_candidate_limit]
         policy = normalize_retrieval_plan(retrieval_plan)
         rerank_degraded = False
         with observation(
             "rag.rerank",
             input={
                 "query": normalized_query,
-                "candidate_count": len(fused_hits),
+                "candidate_count": len(rerank_candidates),
+                "candidate_pool_count": len(fused_hits),
+                "candidate_limit": rerank_candidate_limit,
                 "top_n": rerank_top_n,
                 "provider": self.reranker.name,
                 "model": self._reranker_model(),
                 "query_modality": policy.get("query_modality") or "text",
                 "multimodal": self._rerank_is_multimodal(policy),
-                "image_candidate_count": self._image_candidate_count(fused_hits),
+                "image_candidate_count": self._image_candidate_count(rerank_candidates),
             },
             metadata=self._observability_metadata(retrieval_plan=policy),
         ) as span:
             try:
                 reranked = self._call_reranker(
                     normalized_query,
-                    fused_hits,
+                    rerank_candidates,
                     effective_filter,
                     top_n=rerank_top_n,
                     retrieval_plan=policy,
@@ -699,14 +703,14 @@ class BaseRAGEngine:
                 span.update(output={"reranked_count": len(reranked), "sources": retrieved_source_summary(reranked)})
             except Exception as exc:
                 rerank_degraded = True
-                reranked = HeuristicReranker().rerank(normalized_query, fused_hits, effective_filter, top_n=rerank_top_n, retrieval_plan=policy)
+                reranked = HeuristicReranker().rerank(normalized_query, rerank_candidates, effective_filter, top_n=rerank_top_n, retrieval_plan=policy)
                 degraded.append({"stage": "rerank", "error": type(exc).__name__, "message": str(exc)[:240]})
                 record_error(
                     span,
                     exc,
                     stage="rag.rerank",
                     reason="rerank_provider_failed_fallback_to_heuristic",
-                    extra={"fallback_provider": "heuristic", "candidate_count": len(fused_hits)},
+                    extra={"fallback_provider": "heuristic", "candidate_count": len(rerank_candidates)},
                 )
                 span.update(
                     output={
@@ -769,6 +773,7 @@ class BaseRAGEngine:
                     "dense": len(dense_hits),
                     "bm25": len(bm25_hits),
                     "rrf": len(fused_hits),
+                    "rerank_candidates": len(rerank_candidates),
                     "rerank": len(reranked),
                     "selected": len(selected_sources),
                 },

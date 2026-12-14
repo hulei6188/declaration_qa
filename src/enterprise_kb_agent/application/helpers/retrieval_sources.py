@@ -113,6 +113,8 @@ def merge_query_results_with_coverage(
                 "strategy": str(query.get("strategy") or "hybrid"),
                 "local_rank": local_rank,
             }
+            if query.get("call_id"):
+                match["call_id"] = str(query["call_id"])
             if match_id not in {item["match_id"] for item in entries[entry_index]["matches"]}:
                 entries[entry_index]["matches"].append(match)
             if entry_index not in group_keys[match_id]:

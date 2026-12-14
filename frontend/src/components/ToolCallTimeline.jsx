@@ -112,6 +112,7 @@ function ToolStep({ tool }) {
 
 function argumentDetails(toolName, args = {}) {
   if (toolName === 'knowledge_search') {
+    if (args.query) return [String(args.query)];
     return (args.queries || []).map((query) => {
       const text = typeof query === 'string' ? query : query?.text;
       return text;

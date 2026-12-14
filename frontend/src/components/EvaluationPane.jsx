@@ -361,7 +361,7 @@ function DatasetCasesWorkspace({ cases, runs, onRunCase, onOpenRun, busy, runnin
                 </button>
               </div>
               <details className="dataset-case-reference" open={expandedCaseId === item.case_id} onToggle={(event) => { if (event.currentTarget.open) setExpandedCaseId(item.case_id); else if (expandedCaseId === item.case_id) setExpandedCaseId(''); }}>
-                <summary>查看完整 Base Case</summary>
+                <summary>{expandedCaseId === item.case_id ? '收起 Base Case 详情' : '展开 Base Case 详情'}</summary>
                 <div className="dataset-case-reference-grid">
                   <BaseCaseField label="Case ID" value={item.case_id} code />
                   <BaseCaseField label="用例类型" value={item.case_type} />
