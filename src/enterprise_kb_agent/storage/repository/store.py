@@ -349,6 +349,9 @@ class PostgresGovServiceAgentStore(PostgresStoreBase):
         """按 chunk id 读取知识片段。"""
         return self.knowledge.get_chunks_by_ids(chunk_ids)
 
+    def get_document_chunks(self, document_uid: str) -> list[KnowledgeChunk]:
+        return self.knowledge.get_document_chunks(document_uid)
+
     def get_parent_chunks(self, parent_ids: list[str]) -> list[KnowledgeChunk]:
         """读取父级知识片段。"""
         return self.knowledge.get_parent_chunks(parent_ids)

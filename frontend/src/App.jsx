@@ -22,6 +22,7 @@ import {
   compareVersion,
   rollbackDocument,
   fetchIndexJob,
+  retryIndexJob,
   sendFeedback,
   etlStageLabel,
   compactJson,
@@ -63,6 +64,9 @@ export default function App() {
   const [selectedDocId, setSelectedDocId] = useState(null);
   const [latestVersionId, setLatestVersionId] = useState(null);
   const [docManageResult, setDocManageResult] = useState('选择文档后可发布、灰度、创建新版本或回滚。');
+  const [versionInFlight, setVersionInFlight] = useState(false);
+  const [versionJobId, setVersionJobId] = useState('');
+  const [versionJobStatus, setVersionJobStatus] = useState('');
 
   // ---- 上传 ----
   const [uploadItems, setUploadItems] = useState([]);
@@ -268,51 +272,106 @@ export default function App() {
   }
 
   function selectDocument(docId) {
+    if (versionInFlight) return;
     setSelectedDocId(docId);
+    setLatestVersionId(null);
+    setVersionJobId('');
+    setVersionJobStatus('');
     const doc = documents.find((d) => d.document_id === docId);
     if (doc) {
       const revision = documentRevision(doc);
+      if (['failed', 'indexing'].includes(revision.status) && doc.metadata?.etl_task_id) {
+        setVersionJobId(doc.metadata.etl_task_id);
+        setVersionJobStatus(revision.status === 'failed' ? 'failed' : 'pending');
+      }
       setDocManageResult(`已选择：${doc.title} / ${etlStageLabel(revision.status)} / v${doc.version_no} / ${revision.revision}`);
     }
   }
 
   async function doSetDocumentStatus(action) {
     if (!selectedDocId) { setDocManageResult('请先选择文档。'); return; }
-    try {
-      const res = await setDocumentStatus(selectedDocId, action);
-      const payload = await res.json();
-      setDocManageResult(`状态已更新：${payload.status}`);
-      await loadDocuments();
-    } catch (e) {
-      setDocManageResult(`状态更新失败：${e.message}`);
-    }
+    await runDocumentAction(() => setDocumentStatus(selectedDocId, action), '状态更新');
   }
 
   async function doUpdateRollout() {
     if (!selectedDocId) { setDocManageResult('请先选择文档。'); return; }
     const percent = document.getElementById('rolloutPercent')?.value || 100;
+    await runDocumentAction(() => updateRollout(selectedDocId, percent), '灰度更新');
+  }
+
+  async function runDocumentAction(sendRequest, label) {
+    if (versionInFlight) return;
+    setVersionInFlight(true);
+    setVersionJobId('');
+    setVersionJobStatus('');
+    setDocManageResult(`${label}任务提交中…`);
     try {
-      const res = await updateRollout(selectedDocId, percent);
-      const payload = await res.json();
-      setDocManageResult(`灰度已更新：${payload.rollout_percent}%`);
-      await loadDocuments();
+      const payload = await (await sendRequest()).json();
+      setVersionJobId(payload.job_id || '');
+      await finishVersionJob(payload);
     } catch (e) {
-      setDocManageResult(`灰度更新失败：${e.message}`);
+      setDocManageResult(`${label}失败：${e.message}`);
+    } finally {
+      setVersionInFlight(false);
     }
   }
 
-  async function doCreateVersion(content) {
-    if (!selectedDocId) { setDocManageResult('请先选择文档。'); return; }
-    if (!content) { setDocManageResult('请填写新版本内容。'); return; }
+  async function finishVersionJob(payload) {
+    const job = payload.job_id
+      ? await waitForJob(payload.job_id, undefined, (current) => setDocManageResult(formatJobProgress(current)))
+      : { status: 'succeeded', payload };
+    setVersionJobStatus(job.status);
+    if (['failed', 'cancelled'].includes(job.status)) throw new Error(job.error_message || '版本索引失败');
+    if (job.status !== 'succeeded') {
+      setDocManageResult('任务仍在后台处理，可继续查看进度。');
+      return false;
+    }
+    const result = { ...payload, ...job.payload };
+    setLatestVersionId(result.document_id === selectedDocId ? null : result.document_id);
+    if (['visibility_updated', 'rolled_back'].includes(result.outcome)) {
+      setDocManageResult(`${result.outcome === 'rolled_back' ? '已回滚' : '状态已同步'}：${etlStageLabel(result.status)} · 灰度 ${result.rollout_percent}%`);
+    } else if (['indexed', 'reindexed'].includes(result.outcome)) {
+      setDocManageResult(`v${result.version_no} 的索引已更新，状态：${etlStageLabel(result.status)}。`);
+    } else {
+      setDocManageResult(result.skipped
+        ? '内容和索引配置未变化，已跳过，保留已有版本。'
+        : `草稿 v${result.version_no} 已完成索引，可对比并发布。`);
+    }
+    await loadDocuments();
+    return true;
+  }
+
+  async function doCreateVersion(content, file, changeNote) {
+    if (versionInFlight) return false;
+    if (!selectedDocId) { setDocManageResult('请先选择文档。'); return false; }
+    if (!file && !content?.trim()) { setDocManageResult('请选择更新文件或填写新版本内容。'); return false; }
+    setVersionInFlight(true);
+    setVersionJobId('');
+    setVersionJobStatus('');
+    setDocManageResult('正在提交更新并检查内容变化…');
     try {
-      const res = await createVersion(selectedDocId, content);
+      const res = await createVersion(selectedDocId, content, file, changeNote);
       const payload = await res.json();
-      setLatestVersionId(payload.document_id);
-      setDocManageResult(`已创建 draft 版本：v${payload.version_no}`);
-      if (payload.job_id) await fetchIndexJob(payload.job_id);
-      await loadDocuments();
+      setVersionJobId(payload.job_id || '');
+      return await finishVersionJob(payload);
     } catch (e) {
       setDocManageResult(`创建版本失败：${e.message}`);
+      return false;
+    } finally {
+      setVersionInFlight(false);
+    }
+  }
+
+  async function doRetryVersion() {
+    if (!versionJobId || versionInFlight) return;
+    setVersionInFlight(true);
+    try {
+      if (['failed', 'cancelled'].includes(versionJobStatus)) await retryIndexJob(versionJobId);
+      await finishVersionJob({ job_id: versionJobId });
+    } catch (e) {
+      setDocManageResult(`版本处理失败：${e.message}`);
+    } finally {
+      setVersionInFlight(false);
     }
   }
 
@@ -331,14 +390,7 @@ export default function App() {
 
   async function doRollback() {
     if (!selectedDocId) { setDocManageResult('请先选择要回滚到的版本。'); return; }
-    try {
-      const res = await rollbackDocument(selectedDocId);
-      const payload = await res.json();
-      setDocManageResult(`已回滚并发布：${payload.document_id}`);
-      await loadDocuments();
-    } catch (e) {
-      setDocManageResult(`回滚失败：${e.message}`);
-    }
+    await runDocumentAction(() => rollbackDocument(selectedDocId), '回滚');
   }
 
   // ---- 上传 ----
@@ -353,6 +405,8 @@ export default function App() {
       return;
     }
     setUploadResult('文本入库中');
+    setUploadInFlight(true);
+    setUploadItems([{ id: `text-${Date.now()}`, name: title || '文本内容', status: 'running', message: '提交中', progress: 0, jobId: '', chunksIndexed: null }]);
     try {
       const res = await uploadTextDocument(
         title || content.split('\n')[0].trim().slice(0, 80),
@@ -363,19 +417,26 @@ export default function App() {
       );
       const payload = await res.json();
       if (payload.job_id) {
+        setUploadItems((prev) => prev.map((item) => ({ ...item, jobId: payload.job_id, documentId: payload.document_id })));
         setUploadResult(`索引任务已提交：${payload.document_id}`);
-        const job = await waitForJob(payload.job_id);
+        const job = await waitForJob(payload.job_id, 0);
+        applyUploadJob(0, job);
         if (job.status === 'succeeded') {
-          setUploadResult(`已索引 ${job.payload?.chunks_indexed || payload.chunks_indexed || 0} 个分块 · ${formatJobProgress(job)}`);
-        } else if (job.status === 'failed') {
+          setUploadResult(job.payload?.skipped ? '内容未变化，已跳过重复入库。' : `已索引 ${job.payload?.chunks_indexed || payload.chunks_indexed || 0} 个分块`);
+        } else if (['failed', 'cancelled'].includes(job.status)) {
           throw new Error(job.error_message || '索引任务失败');
+        } else {
+          setUploadResult('任务仍在后台处理，可继续查看进度。');
         }
       } else {
         setUploadResult(`已索引 ${payload.chunks_indexed} 个分块：${payload.document_id}`);
       }
       await loadDocuments();
     } catch (e) {
+      setUploadItems((prev) => prev.map((item) => ({ ...item, status: 'failed', message: e.message })));
       setUploadResult(`上传失败：${e.message}`);
+    } finally {
+      setUploadInFlight(false);
     }
   }
 
@@ -404,6 +465,7 @@ export default function App() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const batch = await res.json();
       const docs = batch.documents || [];
+      if (docs.length !== items.length) throw new Error('部分文件未收到任务确认，请重新提交。');
 
       setUploadItems((prev) =>
         prev.map((it, i) => {
@@ -420,46 +482,20 @@ export default function App() {
       );
 
       let failedCount = 0;
+      let skippedCount = 0;
+      let pendingCount = 0;
       for (let i = 0; i < docs.length; i++) {
         const payload = docs[i];
         if (!payload?.job_id) continue;
         const job = await waitForJob(payload.job_id, i);
         if (['failed', 'cancelled'].includes(job.status)) failedCount += 1;
-        setUploadItems((prev) =>
-          prev.map((it, idx) => {
-            if (idx !== i) return it;
-            if (['failed', 'cancelled'].includes(job.status)) {
-              return {
-                ...it,
-                status: 'failed',
-                message: job.error_message || '索引任务失败',
-                progress: job.progress || it.progress || 0,
-                etl: jobEtl(job),
-              };
-            }
-            if (job.status === 'succeeded') {
-              return {
-                ...it,
-                status: 'succeeded',
-                message: '已入库',
-                chunksIndexed: job.payload?.chunks_indexed || 0,
-                progress: 100,
-                etl: jobEtl(job),
-              };
-            }
-            return {
-              ...it,
-              status: 'pending',
-              message: formatJobProgress(job),
-              progress: job.progress || 0,
-              etl: jobEtl(job),
-            };
-          })
-        );
+        if (job.status === 'succeeded' && job.payload?.skipped) skippedCount += 1;
+        if (!['succeeded', 'failed', 'cancelled'].includes(job.status)) pendingCount += 1;
+        applyUploadJob(i, job);
       }
 
       if (failedCount) throw new Error(`失败 ${failedCount}/${items.length}`);
-      setUploadResult(`批量入库完成`);
+      setUploadResult(pendingCount ? `仍有 ${pendingCount} 个任务在后台处理，可继续查看进度。` : `批量处理完成，${skippedCount} 个文件无变化，已跳过。`);
       await loadDocuments();
     } catch (e) {
       setUploadItems((prev) =>
@@ -471,10 +507,44 @@ export default function App() {
     }
   }
 
-  async function waitForJob(jobId, uploadIdx) {
+  function applyUploadJob(index, job) {
+    const failed = ['failed', 'cancelled'].includes(job.status);
+    const succeeded = job.status === 'succeeded';
+    setUploadItems((prev) => prev.map((item, itemIndex) => itemIndex !== index ? item : {
+      ...item,
+      status: failed ? 'failed' : succeeded ? 'succeeded' : 'pending',
+      message: failed ? job.error_message || '处理失败' : succeeded ? job.payload?.skipped ? '无变化，已跳过' : '已入库' : formatJobProgress(job),
+      chunksIndexed: job.payload?.chunks_indexed || 0,
+      documentId: job.payload?.document_id || item.documentId,
+      progress: succeeded ? 100 : job.progress || 0,
+      etl: jobEtl(job),
+    }));
+  }
+
+  async function doRetryUpload(index) {
+    const item = uploadItems[index];
+    if (!item?.jobId || uploadInFlight) return;
+    setUploadInFlight(true);
+    try {
+      if (item.status === 'failed') await retryIndexJob(item.jobId);
+      const job = await waitForJob(item.jobId, index);
+      applyUploadJob(index, job);
+      setUploadResult(job.status === 'succeeded' ? job.payload?.skipped ? '内容无变化，已跳过。' : '任务已完成。' : formatJobProgress(job));
+      await loadDocuments();
+    } catch (e) {
+      setUploadResult(`处理失败：${e.message}`);
+    } finally {
+      setUploadInFlight(false);
+    }
+  }
+
+  async function waitForJob(jobId, uploadIdx, onProgress) {
+    let latest = { status: 'pending', progress: 0, payload: {} };
     for (let i = 0; i < INDEX_JOB_MAX_ATTEMPTS; i++) {
       try {
         const job = await fetchIndexJob(jobId);
+        latest = job;
+        onProgress?.(job);
         const summary = formatJobProgress(job);
         if (uploadIdx !== undefined && uploadIdx !== null) {
           setUploadItems((prev) =>
@@ -486,11 +556,11 @@ export default function App() {
           );
         }
         if (['succeeded', 'failed', 'cancelled'].includes(job.status)) return job;
-        setUploadResult(summary);
+        if (!onProgress) setUploadResult(summary);
       } catch { /* 重试 */ }
       await sleep(1000);
     }
-    return { status: 'pending', progress: 0, payload: {} };
+    return latest;
   }
 
   // ---- 反馈 ----
@@ -546,6 +616,7 @@ export default function App() {
           uploadResult={uploadResult}
           uploadInFlight={uploadInFlight}
           onUpload={doUpload}
+          onRetryUpload={doRetryUpload}
           onSelectDocument={selectDocument}
           onRefreshDocuments={loadDocuments}
           sidebarCollapsed={sidebarCollapsed}
@@ -562,6 +633,10 @@ export default function App() {
           onCreateVersion={doCreateVersion}
           onCompareVersion={doCompareVersion}
           onRollback={doRollback}
+          versionInFlight={versionInFlight}
+          versionRetryAvailable={Boolean(versionJobId && versionJobStatus && versionJobStatus !== 'succeeded')}
+          versionJobStatus={versionJobStatus}
+          onRetryVersion={doRetryVersion}
           sidebarCollapsed={sidebarCollapsed}
           onToggleSidebar={() => setSidebarCollapsed((value) => !value)}
         />}

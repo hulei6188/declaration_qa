@@ -48,15 +48,20 @@ class RQIndexQueue:
             default_timeout=settings.index_job_timeout_seconds,
         )
         self._job_timeout = settings.index_job_timeout_seconds
+        self._max_retries = settings.index_job_max_retries
+        self._retry_intervals = [settings.index_job_retry_interval_seconds * 3 ** index for index in range(self._max_retries)]
 
     def enqueue(self, job_uid: str) -> dict:
         """投递索引任务并返回队列信息。"""
+        from rq import Retry
+
         rq_job = self._queue.enqueue(
             "enterprise_kb_agent.indexing.tasks.process_index_job_task",
             job_uid,
             job_timeout=self._job_timeout,
             result_ttl=86400,
             failure_ttl=604800,
+            retry=Retry(max=self._max_retries, interval=self._retry_intervals) if self._max_retries else None,
         )
         return {"backend": self.backend, "job_uid": job_uid, "rq_job_id": rq_job.id}
 
@@ -74,3 +79,22 @@ def build_index_queue(
     if backend == "inline":
         return InlineIndexQueue(inline_handler)
     raise ValueError(f"Unsupported index queue backend: {settings.index_queue_backend}")
+
+
+def enqueue_index_job(job_uid: str, *, queue: IndexQueue, job_store: IndexJobStore) -> dict:
+    """Persist dispatch failures so the UI can inspect and retry them."""
+    try:
+        return queue.enqueue(job_uid)
+    except Exception as exc:
+        item = job_store.get_index_job(job_uid) or {}
+        payload = dict(item.get("payload") or {})
+        job_store.update_index_job(
+            job_uid=job_uid, status="failed", progress=0,
+            message="任务投递失败，可以手动重试", error_message=str(exc),
+            payload={
+                **payload,
+                "retry": {**(payload.get("retry") or {}), "dead_letter": True, "failed_stage": "queue"},
+                "etl": {**(payload.get("etl") or {}), "current_stage": "dead_letter", "last_message": "任务投递失败，可以手动重试"},
+            },
+        )
+        return {"backend": queue.backend, "job_uid": job_uid, "error": str(exc)}

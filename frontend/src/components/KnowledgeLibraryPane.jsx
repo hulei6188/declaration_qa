@@ -19,6 +19,7 @@ export default function KnowledgeLibraryPane({
   uploadResult,
   uploadInFlight,
   onUpload,
+  onRetryUpload,
   onSelectDocument,
   onRefreshDocuments,
   sidebarCollapsed,
@@ -130,7 +131,7 @@ export default function KnowledgeLibraryPane({
           <button className="primary full" onClick={handleUpload} disabled={uploadInFlight}><Upload size={15} />上传并索引</button>
           <p className="workbench-status">{uploadResult}</p>
           <div className="upload-queue compact-upload-queue">
-            {uploadItems.map((item) => <UploadQueueItem key={item.id} item={item} />)}
+            {uploadItems.map((item, index) => <UploadQueueItem key={item.id} item={item} onRetry={() => onRetryUpload(index)} retryDisabled={uploadInFlight} />)}
           </div>
         </aside>
       </div>
@@ -138,12 +139,13 @@ export default function KnowledgeLibraryPane({
   );
 }
 
-function UploadQueueItem({ item }) {
+function UploadQueueItem({ item, onRetry, retryDisabled }) {
   const progress = Math.max(0, Math.min(100, Number(item.progress || 0)));
   return (
     <div className={`upload-queue-item ${item.status}`}>
       <span className="upload-state-dot" />
       <div><strong>{escapeHtml(item.name)}</strong><code>{escapeHtml(item.message || '')}{item.chunksIndexed != null ? ` · ${item.chunksIndexed} 分块` : ''}</code><div className="etl-bar"><span style={{ width: `${progress}%` }} /></div></div>
+      {['failed', 'pending'].includes(item.status) && item.jobId && <button onClick={onRetry} disabled={retryDisabled}>{item.status === 'failed' ? '重试' : '查看进度'}</button>}
     </div>
   );
 }

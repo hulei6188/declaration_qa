@@ -49,7 +49,7 @@ class IndexJobRepository(EngineBackedRepository):
                 error_message = :error_message,
                 {payload_assignment}
                 started_at = CASE WHEN CAST(:status AS VARCHAR) = 'running' AND started_at IS NULL THEN CURRENT_TIMESTAMP ELSE started_at END,
-                completed_at = CASE WHEN CAST(:status AS VARCHAR) IN ('succeeded', 'failed', 'cancelled') THEN CURRENT_TIMESTAMP ELSE completed_at END,
+                completed_at = CASE WHEN CAST(:status AS VARCHAR) IN ('succeeded', 'failed', 'cancelled') THEN CURRENT_TIMESTAMP ELSE NULL END,
                 updated_at = CURRENT_TIMESTAMP
             WHERE job_uid = :job_uid
             RETURNING *

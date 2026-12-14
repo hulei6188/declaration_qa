@@ -136,6 +136,9 @@ class KnowledgeDocumentResponse(BaseModel):
     document_id: str
     chunks_indexed: int
     job_id: str | None = None
+    skipped: bool = False
+    outcome: str = "queued"
+    content_hash: str = ""
 
 
 class KnowledgeUploadResponse(KnowledgeDocumentResponse):
@@ -222,6 +225,7 @@ class DocumentRolloutResponse(BaseModel):
     rollout_percent: int
     effective_start_time: str | None = None
     effective_end_time: str | None = None
+    job_id: str | None = None
 
 
 class DocumentVersionRequest(BaseModel):
@@ -239,6 +243,9 @@ class DocumentVersionResponse(BaseModel):
     version_no: int
     status: str
     job_id: str | None = None
+    skipped: bool = False
+    outcome: str = "queued"
+    content_hash: str = ""
 
 
 class DocumentCompareResponse(BaseModel):

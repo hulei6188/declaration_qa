@@ -153,6 +153,27 @@ Invoke-RestMethod -Method Post `
 
 MinerU 用于复杂 PDF 和 Office 文档解析，是可选组件；未启用时会按配置回退到本地解析器。
 
+### 文档变更、去重与失败恢复
+
+文件上传、文本入库和版本更新共用任务流水线：
+
+```text
+上传 / 提交版本
+  → 队列 → 内容哈希、元数据和处理配置比对
+  → 无变化：返回已有文档，记录跳过状态
+  → 有变化：解析 / 分块 → Embedding → 数据库、向量索引、全文索引同步
+  → 全部写入成功后记录完成；失败按配置重试，耗尽后等待人工处理
+```
+
+- 重复文件在解析和 Embedding 之前去重。文本入库使用稳定文档 ID；同一来源版本的相同更新也复用同一版本 ID。权限元数据、分块配置或 Embedding 配置变化不会被误判为无变化。
+- “版本管理”可以填写完整新内容，也可以上传替换文件。文件更新接口为 `POST /knowledge/documents/{document_id}/versions/upload`，使用 multipart 的 `file`，可选 `title`、`policy_version`、`change_note`。新版本继承原文档版本组和 ACL，以草稿入库；内容无变化时返回已有版本。RQ 模式应以任务完成后的 `payload.document_id`、`version_no` 和 `skipped` 为准。
+- 发布、下线、灰度调整与回滚同样返回 `job_id`，通过任务同步 PostgreSQL、Milvus 和 Elasticsearch。前端等待任务完成后显示结果，避免数据库状态已变更而检索索引仍保留旧状态。
+- `GET /index-jobs/{job_id}` 返回处理阶段、内容哈希、跳过结果及 `payload.retry` 中的尝试次数和失败原因。`POST /index-jobs/{job_id}/retry` 可重新处理已结束的任务；排队或执行中的任务不能重复投递。前端支持重试失败任务和继续查看后台任务进度。
+- RQ 默认最多自动重试 3 次，间隔为 10、30、90 秒，可用 `GOV_SERVICE_AGENT_INDEX_JOB_MAX_RETRIES` 和 `GOV_SERVICE_AGENT_INDEX_JOB_RETRY_INTERVAL_SECONDS` 调整。内联开发模式使用相同重试上限，立即重试。最终失败保留在任务表；RQ 的失败任务保留 7 天供排查。
+- 去重记录只在所有索引写入成功后生效。处理同一文档或版本组的任务会串行执行，失败版本不会因残留哈希被跳过；新版本处理失败时，上一版本仍可使用。
+
+当前增量判断以整篇文档为单位：没有变化时跳过整条处理链路，有变化时完整索引该版本。外部 Confluence、Git、数据库变更订阅尚未接入。
+
 ### 知识库访问控制
 
 文档入库时可以在 `metadata` 中声明组织维度和访问范围。
@@ -268,6 +289,8 @@ GitHub Actions 中配置 `EVAL_BASE_URL`、数据集 ID、基线 Run ID 和 `EVA
 | Agent Run | `GET /agent-runs/{run_id}` |
 | 文档上传 | `POST /knowledge/documents`、`POST /knowledge/upload` |
 | 文档版本 | `POST /knowledge/documents/{id}/versions` |
+| 上传更新文件 | `POST /knowledge/documents/{id}/versions/upload` |
+| 索引任务 / 重试 | `GET /index-jobs/{id}`、`POST /index-jobs/{id}/retry` |
 | 评测数据集 | `GET/POST /evaluation/datasets` |
 | 启动评测 | `POST /evaluation/datasets/{id}/runs` |
 | 失败样本池 | `GET /evaluation/candidates` |

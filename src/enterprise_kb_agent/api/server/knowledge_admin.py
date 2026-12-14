@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+import json
+from dataclasses import asdict, replace
 from threading import Lock
 
 from fastapi import HTTPException
 
 from enterprise_kb_agent.api.schemas import DocumentRolloutRequest, DocumentVersionRequest
 from enterprise_kb_agent.api.server.runtime import workflow
+from enterprise_kb_agent.indexing.changes import source_metadata
 from enterprise_kb_agent.rag.retrieval import sanitize_metadata
 
 
@@ -82,7 +84,7 @@ def document_record_from_domain(document) -> dict:
         "rollout_percent": document.rollout_percent,
         "effective_start_time": document.effective_start_time.isoformat() if document.effective_start_time else None,
         "effective_end_time": document.effective_end_time.isoformat() if document.effective_end_time else None,
-        "chunk_count": len(workflow.rag_engine.document_chunks(document)),
+        "chunk_count": len(workflow.rag_engine.get_document_chunks(document.id)) if hasattr(workflow.rag_engine, "get_document_chunks") else len(workflow.rag_engine.document_chunks(document)),
         "change_note": document.change_note,
         "metadata": sanitize_metadata(document.metadata),
         "created_at": "",
@@ -149,10 +151,12 @@ def create_version(source_document_id: str, new_document_id: str, request: Docum
     source = get_document_record(source_document_id)
     if not source:
         raise HTTPException(status_code=404, detail="Document not found")
+    if source.get("status") in {"indexing", "failed"}:
+        raise HTTPException(status_code=409, detail="请先完成或重试原文档的索引任务")
     version_group_uid = str(source.get("version_group_uid") or source_document_id)
     existing_versions = [item["version_no"] for item in list_document_records() if item.get("version_group_uid") == version_group_uid]
     version_no = max(existing_versions or [int(source.get("version_no") or 1)]) + 1
-    metadata = sanitize_metadata(dict(source.get("metadata") or {}))
+    metadata = source_metadata(source.get("metadata"))
     if request.policy_version:
         metadata["policy_version"] = request.policy_version
     return {
@@ -171,6 +175,27 @@ def create_version(source_document_id: str, new_document_id: str, request: Docum
         "effective_end_time": metadata.get("effective_end_time") or source.get("effective_end_time"),
         "metadata": metadata,
     }
+
+
+def create_refresh_payload(document_id: str, changes: dict, *, retire_other_versions: bool = False) -> dict:
+    source = get_document_record(document_id)
+    if not source:
+        raise HTTPException(status_code=404, detail="Document not found")
+    if source.get("status") in {"indexing", "failed"}:
+        raise HTTPException(status_code=409, detail="请先完成或重试文档索引")
+    payload = {
+        "document_id": document_id,
+        "version_group_uid": source.get("version_group_uid") or document_id,
+        "changes": {"status": source["status"], **changes}, "retire_other_versions": retire_other_versions,
+    }
+    if not callable(getattr(workflow.audit_store, "get_document_chunks", None)):
+        document = find_rag_document(document_id)
+        if document:
+            # The development store has no durable chunks; keep retry input before touching the index.
+            chunks = workflow.rag_engine.get_document_chunks(document_id) if hasattr(workflow.rag_engine, "get_document_chunks") else workflow.rag_engine.document_chunks(document)
+            snapshot = {"record": source, "chunks": [asdict(chunk) for chunk in chunks]}
+            payload["source_snapshot"] = json.loads(json.dumps(snapshot, ensure_ascii=False, default=str))
+    return payload
 
 
 def rollback_to_document(target_document_id: str, change_note: str) -> dict:

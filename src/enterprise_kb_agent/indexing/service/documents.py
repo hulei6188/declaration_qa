@@ -9,6 +9,10 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from enterprise_kb_agent.core.config import GovServiceAgentSettings
 from enterprise_kb_agent.core.domain import KnowledgeDocument
+from enterprise_kb_agent.indexing.changes import (
+    INGESTION_KEY, content_hash, indexed_document_record, ingestion_receipt, next_version_number,
+    source_metadata, unchanged_document, unchanged_result,
+)
 from enterprise_kb_agent.indexing.chunking import (
     ChonkieChunkingError,
     build_fallback_chunk_specs,
@@ -39,7 +43,6 @@ def process_document_index(
 ) -> dict[str, Any]:
     """处理单篇知识文档的索引入库。"""
     stage_callback = stage_callback or (lambda *args, **kwargs: None)
-    stage_callback("extract", 20, "Raw document accepted and text extraction started", {})
     input_type = str(payload.get("input_type") or "text")
     uploaded_data = b""
     uploaded_blocks = []
@@ -47,10 +50,46 @@ def process_document_index(
     ocr_client = None
     if input_type == "file":
         file_path = Path(str(payload.get("file_path") or ""))
-        if not file_path.exists():
+        if not file_path.is_file():
             raise FileNotFoundError(f"Uploaded file is missing: {file_path}")
-        data = file_path.read_bytes()
-        uploaded_data = data
+        uploaded_data = file_path.read_bytes()
+    receipt = ingestion_receipt(
+        payload, settings,
+        input_hash=content_hash(uploaded_data if input_type == "file" else str(payload.get("content") or "")),
+    )
+    stage_callback("change_detect", 15, "正在检查内容哈希和索引配置", {"input_hash": receipt["input_hash"]})
+    existing = indexed_document_record(workflow, str(payload["document_id"]))
+    source = indexed_document_record(workflow, str(payload.get("base_document_id") or ""))
+    for candidate, is_source in ((existing, False), (source, True)):
+        if unchanged_document(payload, receipt, candidate, version_source=is_source) or (
+            not is_source and payload.get("base_document_id") and unchanged_document(payload, receipt, candidate, version_source=True)
+        ):
+            result = unchanged_result(candidate)
+            stage_callback("unchanged", 100, result["message"], {"document_id": result["document_id"], "content_hash": result["content_hash"]})
+            return result
+    if payload.get("base_document_id"):
+        if not source:
+            raise ValueError("原文档已不存在，无法创建版本")
+        payload = {**payload, "version_no": next_version_number(workflow, source, existing)}
+    if existing and existing.get("status") not in {"indexing", "failed"}:
+        # Rebuilding an existing content identity must not undo a later publish/unpublish/rollout decision.
+        payload = {
+            **payload,
+            "status": existing["status"],
+            "rollout_percent": existing.get("rollout_percent", payload.get("rollout_percent", 100)),
+            "change_note": existing.get("change_note", payload.get("change_note", "")),
+        }
+        existing_metadata = dict(existing.get("metadata") or {})
+        previous_receipt = existing_metadata.get(INGESTION_KEY) or {}
+        if payload.get("base_document_id") or previous_receipt.get("request_hash") == receipt["request_hash"]:
+            dates = {}
+            for key in ("effective_start_time", "effective_end_time"):
+                value = existing.get(key) or existing_metadata.get(key)
+                dates[key] = value.isoformat() if hasattr(value, "isoformat") else value
+            payload = {**payload, **dates, "metadata": {**(payload.get("metadata") or {}), **dates}}
+    stage_callback("extract", 20, "正在解析文档", {})
+    if input_type == "file":
+        data = uploaded_data
         ocr_client = (
             HttpOcrClient(url=settings.ocr_api_url, api_key=settings.ocr_api_key, model=settings.ocr_model)
             if settings.ocr_api_url
@@ -97,7 +136,8 @@ def process_document_index(
     title = str(payload.get("title") or filename or payload["document_id"])
     source_url = str(payload.get("source_url") or "")
     parsed_metadata = extract_document_metadata(content, title=title, source_url=source_url)
-    metadata = {**parsed_metadata, **sanitize_metadata(dict(payload.get("metadata") or {}))}
+    metadata = {**parsed_metadata, **source_metadata(payload.get("metadata"))}
+    metadata[INGESTION_KEY] = {**receipt, "content_hash": content_hash(content)}
     if parse_metadata:
         metadata["document_parse"] = sanitize_metadata(parse_metadata)
     requested_chunking_strategy = normalize_chunking_strategy(
@@ -153,7 +193,7 @@ def process_document_index(
     stage_callback(
         "metadata",
         30,
-        "Government document metadata extracted",
+        "文档元数据已提取",
         {
             "item_code": metadata.get("item_code") or "",
             "item_name": metadata.get("item_name") or "",
@@ -212,12 +252,18 @@ def process_document_index(
     )
     return {
         "document_id": document.id,
+        "version_group_uid": document.version_group_uid,
+        "version_no": document.version_no,
+        "status": document.status,
         "chunks_indexed": chunks_indexed,
         "filename": filename,
         "content_type": content_type,
         "chunking_strategy": metadata["chunking_strategy"],
         "attachments": metadata.get("attachment_indexing") or {},
-        "message": "Document indexed",
+        "content_hash": metadata[INGESTION_KEY]["content_hash"],
+        "outcome": "reindexed" if existing else "version_created" if payload.get("base_document_id") else "indexed",
+        "skipped": False,
+        "message": "文档索引已更新，保留现有发布状态" if existing else "新版本草稿已完成索引" if payload.get("base_document_id") else "文档已完成索引",
     }
 
 

@@ -154,6 +154,8 @@ class GovServiceAgentSettings(BaseSettings):
     index_queue_backend: str = Field(default="inline", alias="GOV_SERVICE_AGENT_INDEX_QUEUE_BACKEND")
     index_queue_name: str = Field(default="declaration-qa-index", alias="GOV_SERVICE_AGENT_INDEX_QUEUE_NAME")
     index_job_timeout_seconds: int = Field(default=7200, alias="GOV_SERVICE_AGENT_INDEX_JOB_TIMEOUT_SECONDS")
+    index_job_max_retries: int = Field(default=3, ge=0, le=10, alias="GOV_SERVICE_AGENT_INDEX_JOB_MAX_RETRIES")
+    index_job_retry_interval_seconds: int = Field(default=10, ge=0, le=3600, alias="GOV_SERVICE_AGENT_INDEX_JOB_RETRY_INTERVAL_SECONDS")
     upload_dir: str = Field(default="data/declaration_qa/uploads", alias="GOV_SERVICE_AGENT_UPLOAD_DIR")
     chat_image_dir: str = Field(default="data/declaration_qa/query_images", alias="GOV_SERVICE_AGENT_CHAT_IMAGE_DIR")
     chat_image_max_bytes: int = Field(default=8 * 1024 * 1024, alias="GOV_SERVICE_AGENT_CHAT_IMAGE_MAX_BYTES")

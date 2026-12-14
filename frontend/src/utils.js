@@ -38,15 +38,21 @@ export const ETL_STAGE_LABELS = {
   waiting: '等待',
   pending: '排队中',
   accepted: '已接收',
+  change_detect: '检查变化',
+  unchanged: '无变化，已跳过',
   extract: '解析',
   metadata: '元数据',
   transform: '层级切块',
   embedding_load: '向量入库',
-  atomic_publish: '原子发布',
+  atomic_publish: '同步发布',
   indexing: '入库中',
   published: '已发布',
   draft: '草稿',
+  deprecated: '已下线',
   succeeded: '已完成',
+  completed: '已同步',
+  retry_wait: '等待自动重试',
+  dead_letter: '需要人工处理',
   reindex: '重建索引',
   delete: '删除索引',
   cancelled: '已取消',
@@ -115,7 +121,10 @@ async function request(url, options = {}) {
     headers: { 'Content-Type': 'application/json', ...options.headers },
     ...options,
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) {
+    const payload = await res.json().catch(() => ({}));
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+  }
   return res;
 }
 
@@ -213,10 +222,18 @@ export function updateRollout(documentId, percent) {
   });
 }
 
-export function createVersion(documentId, content) {
+export function createVersion(documentId, content, file = null, changeNote = '') {
+  if (file) {
+    const form = new FormData();
+    form.append('file', file);
+    form.append('change_note', changeNote || '上传文件更新');
+    return request(`/api/declaration-qa/knowledge/documents/${documentId}/versions/upload`, {
+      method: 'POST', headers: {}, body: form,
+    });
+  }
   return request(`/api/declaration-qa/knowledge/documents/${documentId}/versions`, {
     method: 'POST',
-    body: JSON.stringify({ content, change_note: '前端创建新版本' }),
+    body: JSON.stringify({ content, change_note: changeNote || '前端创建新版本' }),
   });
 }
 
@@ -234,6 +251,10 @@ export function rollbackDocument(targetDocumentId) {
 // 索引任务
 export function fetchIndexJob(jobId) {
   return requestJson(`/api/declaration-qa/index-jobs/${jobId}`);
+}
+
+export function retryIndexJob(jobId) {
+  return requestJson(`/api/declaration-qa/index-jobs/${jobId}/retry`, { method: 'POST' });
 }
 
 // 反馈

@@ -62,6 +62,10 @@ class InMemoryRAGEngine(BaseRAGEngine):
         """返回已加载文档。"""
         return list(self._documents.values())
 
+    def get_document_chunks(self, document_id: str) -> list[KnowledgeChunk]:
+        """Return the indexed snapshot, including chunks retained for draft versions."""
+        return [chunk for chunk in self._chunks.values() if chunk.doc_id == document_id]
+
     def index_chunks(self, document: KnowledgeDocument, chunks: list[KnowledgeChunk]) -> int:
         """将片段写入本地内存和本地索引。"""
         self.delete_document(document.id)

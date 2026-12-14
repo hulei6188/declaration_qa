@@ -82,6 +82,8 @@ class InMemoryIndexJobStore:
         )
         if status == "running" and not job.get("started_at"):
             job["started_at"] = now
+        if status in {"pending", "running"}:
+            job["completed_at"] = None
         if status in {"succeeded", "failed", "cancelled"}:
             job["completed_at"] = now
         return dict(job)

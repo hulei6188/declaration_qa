@@ -193,6 +193,15 @@ class KnowledgeRepository(EngineBackedRepository):
         """按公开 parent chunk_uid 批量查询父级片段。"""
         return self.get_chunks_by_ids(parent_ids)
 
+    def get_document_chunks(self, document_uid: str) -> list[KnowledgeChunk]:
+        """Read persisted chunks for an indexing task, including unpublished versions."""
+        with self.engine.begin() as connection:
+            rows = connection.execute(
+                chunk_select_sql("d.document_uid = :document_uid", published_only=False),
+                {"document_uid": document_uid},
+            ).mappings().all()
+        return [knowledge_chunk_from_row(row) for row in rows]
+
     def knowledge_base_revision(self) -> str:
         """返回知识库当前修订标识。"""
         with self.engine.begin() as connection:

@@ -13,6 +13,13 @@ def process_index_job_task(job_uid: str) -> dict:
     workflow = create_workflow(settings)
     try:
         job_store = create_index_job_store(workflow)
-        return process_index_job(job_uid, workflow=workflow, job_store=job_store, settings=settings)
+        from rq import get_current_job
+
+        current_job = get_current_job()
+        remaining = int(getattr(current_job, "retries_left", 0) or 0)
+        return process_index_job(
+            job_uid, workflow=workflow, job_store=job_store, settings=settings,
+            retries_remaining=remaining, raise_on_error=True,
+        )
     finally:
         workflow.close()

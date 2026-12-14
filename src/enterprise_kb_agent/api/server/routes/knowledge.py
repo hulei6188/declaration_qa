@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from uuid import uuid4
-
 from fastapi import Depends, File, Form, HTTPException, UploadFile
 
 from enterprise_kb_agent.api.auth import RequestContext, require_service_or_user
@@ -28,17 +26,59 @@ from enterprise_kb_agent.api.schemas import (
 from enterprise_kb_agent.api.server.dependencies import auth_context
 from enterprise_kb_agent.api.server.knowledge_admin import (
     compare_text,
+    create_refresh_payload,
     create_version,
     ensure_knowledge_base_fresh,
     get_document_record,
     list_document_records,
-    rollback_to_document,
-    set_document_status,
-    update_rollout,
 )
 from enterprise_kb_agent.api.server.runtime import index_job_store, index_queue, settings
-from enterprise_kb_agent.api.server.uploads import batch_upload_title, enqueue_upload_document, parse_metadata_form
+from enterprise_kb_agent.api.server.uploads import batch_upload_title, enqueue_upload_document, parse_metadata_form, stage_upload_bytes
+from enterprise_kb_agent.indexing.changes import content_hash, source_metadata, stable_text_document_id, stable_version_document_id
+from enterprise_kb_agent.indexing.queue import enqueue_index_job
 from enterprise_kb_agent.rag.engine.chunking import normalize_chunking_strategy
+
+
+def enqueue_job(job_uid: str) -> dict:
+    return enqueue_index_job(job_uid, queue=index_queue, job_store=index_job_store)
+
+
+def enqueue_document_version(document_id: str, request: DocumentVersionRequest, *, data: bytes | None = None, filename: str = "", content_type: str = "") -> DocumentVersionResponse:
+    payload = create_version(document_id, "", request)
+    payload.update({
+        "base_document_id": document_id,
+        "input_type": "file" if data is not None else "text",
+        "status": "draft", "rollout_percent": 0, "change_note": request.change_note,
+        "chunking_strategy": normalize_chunking_strategy((payload.get("metadata") or {}).get("chunking_strategy")),
+    })
+    if data is not None:
+        payload.update({"filename": filename, "content_type": content_type or "application/octet-stream"})
+    new_document_id = stable_version_document_id(
+        document_id, payload, input_hash=content_hash(data if data is not None else payload["content"]),
+    )
+    payload["document_id"] = new_document_id
+    if data is not None:
+        payload["file_path"] = str(stage_upload_bytes(data, filename=filename, document_id=new_document_id))
+        payload.pop("content", None)
+    job = index_job_store.create_index_job(job_type="document_index", payload=payload)
+    enqueue_job(job["job_uid"])
+    result = (index_job_store.get_index_job(job["job_uid"]) or job).get("payload") or payload
+    return DocumentVersionResponse(
+        document_id=str(result.get("document_id") or new_document_id),
+        version_group_uid=str(result.get("version_group_uid") or payload["version_group_uid"]),
+        version_no=int(result.get("version_no") or payload["version_no"]),
+        status=str(result.get("status") or "draft"), job_id=job["job_uid"],
+        skipped=bool(result.get("skipped")), outcome=str(result.get("outcome") or "queued"),
+        content_hash=str(result.get("content_hash") or ""),
+    )
+
+
+def enqueue_document_refresh(document_id: str, changes: dict, *, retire_other_versions: bool = False) -> dict:
+    payload = create_refresh_payload(document_id, changes, retire_other_versions=retire_other_versions)
+    job = index_job_store.create_index_job(job_type="document_refresh", payload=payload)
+    enqueue_job(job["job_uid"])
+    result = index_job_store.get_index_job(job["job_uid"]) or job
+    return {"job_id": job["job_uid"], "job_status": result["status"], **(result.get("payload") or {})}
 
 
 def register_knowledge_routes(app):
@@ -47,7 +87,7 @@ def register_knowledge_routes(app):
     def add_document(request: KnowledgeDocumentRequest, context: RequestContext = Depends(auth_context)):
         """创建文本知识文档索引任务。"""
         require_service_or_user(context, settings)
-        document_id = f"doc-{uuid4().hex}"
+        document_id = stable_text_document_id(request.model_dump(mode="json"))
         job = index_job_store.create_index_job(
             job_type="document_index",
             payload={
@@ -65,16 +105,19 @@ def register_knowledge_routes(app):
                 "status": request.status,
                 "effective_start_time": request.effective_start_time.isoformat() if request.effective_start_time else None,
                 "effective_end_time": request.effective_end_time.isoformat() if request.effective_end_time else None,
-                "metadata": request.metadata,
+                "metadata": source_metadata(request.metadata),
             },
         )
-        index_queue.enqueue(job["job_uid"])
+        enqueue_job(job["job_uid"])
         final_job = index_job_store.get_index_job(job["job_uid"]) or job
         final_payload = final_job.get("payload") or {}
         return KnowledgeDocumentResponse(
             document_id=document_id,
             chunks_indexed=int(final_payload.get("chunks_indexed") or 0),
             job_id=job["job_uid"],
+            skipped=bool(final_payload.get("skipped")),
+            outcome=str(final_payload.get("outcome") or "queued"),
+            content_hash=str(final_payload.get("content_hash") or ""),
         )
 
     @app.post("/api/declaration-qa/knowledge/upload", response_model=KnowledgeUploadResponse)
@@ -158,7 +201,7 @@ def register_knowledge_routes(app):
         """创建知识库重建索引任务。"""
         require_service_or_user(context, settings)
         job = index_job_store.create_index_job(job_type="knowledge_base_reindex", payload={})
-        index_queue.enqueue(job["job_uid"])
+        enqueue_job(job["job_uid"])
         final_job = index_job_store.get_index_job(job["job_uid"]) or job
         final_payload = final_job.get("payload") or {}
         return ReindexResponse(
@@ -178,16 +221,27 @@ def register_knowledge_routes(app):
 
     @app.post("/api/declaration-qa/index-jobs/{job_id}/retry", response_model=RetryIndexJobResponse)
     def retry_index_job(job_id: str, context: RequestContext = Depends(auth_context)):
-        """基于失败任务创建重试任务。"""
+        """重新投递已结束的任务，保留原始输入和失败记录。"""
         require_service_or_user(context, settings)
         item = index_job_store.get_index_job(job_id)
         if not item:
             raise HTTPException(status_code=404, detail="Index job not found")
+        if item.get("status") in {"pending", "running"}:
+            raise HTTPException(status_code=409, detail="任务仍在排队或执行，请等待当前尝试结束")
         payload = item.get("payload") or {}
         job_type = item.get("job_type")
-        if job_type not in {"knowledge_base_reindex", "document_delete", "document_index"}:
+        if job_type not in {"knowledge_base_reindex", "document_delete", "document_index", "document_refresh"}:
             raise HTTPException(status_code=400, detail=f"Unsupported index job type: {job_type}")
-        index_queue.enqueue(job_id)
+        retry = payload.get("retry") or {}
+        index_job_store.update_index_job(
+            job_uid=job_id, status="pending", progress=0, message="等待重新处理",
+            payload={
+                **payload,
+                "retry": {**retry, "attempts": 0, "remaining": settings.index_job_max_retries, "dead_letter": False, "manual_retries": int(retry.get("manual_retries") or 0) + 1},
+                "etl": {**(payload.get("etl") or {}), "current_stage": "pending", "last_message": "等待重新处理"},
+            },
+        )
+        enqueue_job(job_id)
         updated = index_job_store.get_index_job(job_id) or item
         return {**updated, "retried": True}
 
@@ -196,7 +250,7 @@ def register_knowledge_routes(app):
         """删除知识文档及相关片段。"""
         require_service_or_user(context, settings)
         job = index_job_store.create_index_job(job_type="document_delete", payload={"document_id": document_id})
-        index_queue.enqueue(job["job_uid"])
+        enqueue_job(job["job_uid"])
         final_job = index_job_store.get_index_job(job["job_uid"]) or job
         final_payload = final_job.get("payload") or {}
         return DeleteDocumentResponse(document_id=document_id, deleted=bool(final_payload.get("deleted")), job_id=job["job_uid"])
@@ -211,62 +265,52 @@ def register_knowledge_routes(app):
     def publish_document(document_id: str, context: RequestContext = Depends(auth_context)):
         """发布指定知识文档。"""
         require_service_or_user(context, settings)
-        payload = set_document_status(document_id, "published")
+        source = get_document_record(document_id)
+        rollout = int((source or {}).get("rollout_percent") or 100)
+        payload = enqueue_document_refresh(document_id, {"status": "published", "rollout_percent": rollout})
         ensure_knowledge_base_fresh(force=True)
-        return DocumentStatusResponse(document_id=document_id, status=payload["status"])
+        return DocumentStatusResponse(document_id=document_id, status=payload.get("status") or "indexing", job_id=payload["job_id"])
 
     @app.post("/api/declaration-qa/knowledge/documents/{document_id}/unpublish", response_model=DocumentStatusResponse)
     def unpublish_document(document_id: str, context: RequestContext = Depends(auth_context)):
         """下线指定知识文档。"""
         require_service_or_user(context, settings)
-        payload = set_document_status(document_id, "deprecated")
+        payload = enqueue_document_refresh(document_id, {"status": "deprecated"})
         ensure_knowledge_base_fresh(force=True)
-        return DocumentStatusResponse(document_id=document_id, status=payload["status"])
+        return DocumentStatusResponse(document_id=document_id, status=payload.get("status") or "indexing", job_id=payload["job_id"])
 
     @app.post("/api/declaration-qa/knowledge/documents/{document_id}/rollout", response_model=DocumentRolloutResponse)
     def update_document_rollout(document_id: str, request: DocumentRolloutRequest, context: RequestContext = Depends(auth_context)):
         """调整知识文档灰度比例。"""
         require_service_or_user(context, settings)
-        payload = update_rollout(document_id, request)
+        payload = enqueue_document_refresh(document_id, request.model_dump(mode="json"))
         ensure_knowledge_base_fresh(force=True)
-        return DocumentRolloutResponse(**payload)
+        return DocumentRolloutResponse(document_id=document_id, **request.model_dump(mode="json"), job_id=payload["job_id"])
 
     @app.post("/api/declaration-qa/knowledge/documents/{document_id}/versions", response_model=DocumentVersionResponse)
     def create_document_version(document_id: str, request: DocumentVersionRequest, context: RequestContext = Depends(auth_context)):
         """基于已有文档创建新版本。"""
         require_service_or_user(context, settings)
-        new_document_id = f"doc-{uuid4().hex}"
-        payload = create_version(document_id, new_document_id, request)
-        job = index_job_store.create_index_job(
-            job_type="document_index",
-            payload={
-                "input_type": "text",
-                "document_id": new_document_id,
-                "title": payload["title"],
-                "content": payload["content"],
-                "filename": payload.get("filename", ""),
-                "content_type": payload.get("content_type", "text/plain"),
-                "region_code": payload["region_code"],
-                "policy_version": payload["policy_version"],
-                "source_url": payload.get("source_url", ""),
-                "audit_node": payload.get("audit_node", ""),
-                "status": "draft",
-                "version_group_uid": payload["version_group_uid"],
-                "version_no": payload["version_no"],
-                "rollout_percent": 0,
-                "change_note": request.change_note,
-                "effective_start_time": payload.get("effective_start_time"),
-                "effective_end_time": payload.get("effective_end_time"),
-                "metadata": payload.get("metadata") or {},
-            },
-        )
-        index_queue.enqueue(job["job_uid"])
-        return DocumentVersionResponse(
-            document_id=new_document_id,
-            version_group_uid=payload["version_group_uid"],
-            version_no=payload["version_no"],
-            status="draft",
-            job_id=job["job_uid"],
+        return enqueue_document_version(document_id, request)
+
+    @app.post("/api/declaration-qa/knowledge/documents/{document_id}/versions/upload", response_model=DocumentVersionResponse)
+    async def upload_document_version(
+        document_id: str,
+        context: RequestContext = Depends(auth_context),
+        file: UploadFile = File(...),
+        title: str = Form("", max_length=200),
+        policy_version: str = Form("", max_length=80),
+        change_note: str = Form("上传文件更新", max_length=1000),
+    ):
+        """上传替换文件，沿用原文档的版本组和业务权限。"""
+        require_service_or_user(context, settings)
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=422, detail="上传文件不能为空")
+        return enqueue_document_version(
+            document_id,
+            DocumentVersionRequest(title=title or None, policy_version=policy_version or None, change_note=change_note),
+            data=data, filename=file.filename or "upload.bin", content_type=file.content_type or "application/octet-stream",
         )
 
     @app.get("/api/declaration-qa/knowledge/documents/{left_document_id}/compare/{right_document_id}", response_model=DocumentCompareResponse)
@@ -290,6 +334,10 @@ def register_knowledge_routes(app):
     def rollback_document(request: DocumentRollbackRequest, context: RequestContext = Depends(auth_context)):
         """将文档版本组回滚到指定版本。"""
         require_service_or_user(context, settings)
-        payload = rollback_to_document(request.target_document_id, request.change_note)
+        payload = enqueue_document_refresh(
+            request.target_document_id,
+            {"status": "published", "rollout_percent": 100, "change_note": request.change_note},
+            retire_other_versions=True,
+        )
         ensure_knowledge_base_fresh(force=True)
-        return DocumentStatusResponse(document_id=payload["document_id"], status=payload["status"])
+        return DocumentStatusResponse(document_id=request.target_document_id, status=payload.get("status") or "indexing", job_id=payload["job_id"])

@@ -200,8 +200,9 @@ def normalize_eval_candidate(row) -> dict[str, Any]:
     }
 
 
-def chunk_select_sql(where_clause: str):
+def chunk_select_sql(where_clause: str, *, published_only: bool = True):
     """构建包含文档和父级元数据的已发布片段查询语句。"""
+    visibility = "d.status = 'published' AND c.status = 'published' AND" if published_only else ""
     return text(
         f"""
         SELECT
@@ -219,9 +220,7 @@ def chunk_select_sql(where_clause: str):
         FROM declaration_qa.chunks c
         JOIN declaration_qa.documents d ON d.id = c.document_id
         LEFT JOIN declaration_qa.chunks p ON p.id = c.parent_chunk_id
-        WHERE d.status = 'published'
-          AND c.status = 'published'
-          AND ({where_clause})
+        WHERE {visibility} ({where_clause})
         ORDER BY d.id ASC, c.chunk_index ASC, c.id ASC
         """
     )
