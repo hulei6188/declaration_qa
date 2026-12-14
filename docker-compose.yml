@@ -28,6 +28,54 @@ services:
     ports:
       - "6380:6379"
 
+  mq-namesrv:
+    image: apache/rocketmq:5.3.3
+    command: ["sh", "mqnamesrv"]
+    environment:
+      JAVA_OPT_EXT: -Xms128m -Xmx128m -Xmn64m
+
+  mq-broker:
+    image: apache/rocketmq:5.3.3
+    command: ["sh", "mqbroker"]
+    environment:
+      NAMESRV_ADDR: mq-namesrv:9876
+      JAVA_OPT_EXT: -Xms256m -Xmx256m -Xmn96m -XX:MaxDirectMemorySize=256m
+    volumes:
+      - rocketmq_store:/home/rocketmq/store
+    depends_on:
+      - mq-namesrv
+
+  mq-proxy:
+    image: apache/rocketmq:5.3.3
+    command: ["sh", "mqproxy", "-pc", "/etc/knowledge-proxy.json"]
+    environment:
+      NAMESRV_ADDR: mq-namesrv:9876
+      JAVA_OPT_EXT: -Xms192m -Xmx192m -Xmn96m -XX:MaxDirectMemorySize=192m
+    ports:
+      - "127.0.0.1:32681:32681"
+    volumes:
+      - ./config/rocketmq-proxy.json:/etc/knowledge-proxy.json:ro
+    depends_on:
+      - mq-broker
+
+  mq-init:
+    image: apache/rocketmq:5.3.3
+    depends_on:
+      - mq-broker
+    command:
+      - sh
+      - -ec
+      - |
+        for attempt in $$(seq 1 24); do
+          if sh mqadmin clusterList -n mq-namesrv:9876 | grep -q DefaultCluster; then
+            sh mqadmin updateTopic -n mq-namesrv:9876 -c DefaultCluster -t knowledge-sync -w 4 -r 4
+            sh mqadmin updateSubGroup -n mq-namesrv:9876 -c DefaultCluster -g knowledge-indexer
+            exit 0
+          fi
+          sleep 3
+        done
+        exit 1
+
   milvus:
     image: milvusdb/milvus:v2.5.4
     command: ["milvus", "run", "standalone"]
@@ -62,6 +110,7 @@ services:
       - elasticsearch
 
 volumes:
+  rocketmq_store:
   postgres_data:
   postgres_eval_data:
   milvus_data:

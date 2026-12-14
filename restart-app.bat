@@ -190,7 +190,7 @@ exit /b %errorlevel%
 :run_worker
 title Enterprise Knowledge Agent Worker
 set "PYTHONPATH=%PROJECT_ROOT%src"
-echo Starting RQ index worker with conda environment "%CONDA_ENV%" ...
+echo Starting RocketMQ index worker with conda environment "%CONDA_ENV%" ...
 "%PYTHON_EXE%" -m enterprise_kb_agent.indexing.worker
 exit /b %errorlevel%
 

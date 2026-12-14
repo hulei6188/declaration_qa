@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from pathlib import Path
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -151,12 +150,18 @@ class GovServiceAgentSettings(BaseSettings):
     attachment_pdf_ocr_max_pages: int = Field(default=8, alias="GOV_SERVICE_AGENT_ATTACHMENT_PDF_OCR_MAX_PAGES")
     attachment_pdf_ocr_dpi: int = Field(default=180, alias="GOV_SERVICE_AGENT_ATTACHMENT_PDF_OCR_DPI")
 
-    index_queue_backend: str = Field(default="inline", alias="GOV_SERVICE_AGENT_INDEX_QUEUE_BACKEND")
-    index_queue_name: str = Field(default="declaration-qa-index", alias="GOV_SERVICE_AGENT_INDEX_QUEUE_NAME")
     index_job_timeout_seconds: int = Field(default=7200, alias="GOV_SERVICE_AGENT_INDEX_JOB_TIMEOUT_SECONDS")
     index_job_max_retries: int = Field(default=3, ge=0, le=10, alias="GOV_SERVICE_AGENT_INDEX_JOB_MAX_RETRIES")
     index_job_retry_interval_seconds: int = Field(default=10, ge=0, le=3600, alias="GOV_SERVICE_AGENT_INDEX_JOB_RETRY_INTERVAL_SECONDS")
-    upload_dir: str = Field(default="data/declaration_qa/uploads", alias="GOV_SERVICE_AGENT_UPLOAD_DIR")
+    sync_feed_url: str = Field(default="", alias="GOV_SERVICE_AGENT_SYNC_FEED_URL")
+    sync_feed_token: str = Field(default="", repr=False, alias="GOV_SERVICE_AGENT_SYNC_FEED_TOKEN")
+    sync_poll_seconds: int = Field(default=300, ge=1, alias="GOV_SERVICE_AGENT_SYNC_POLL_SECONDS")
+    rocketmq_endpoints: str = Field(default="", alias="GOV_SERVICE_AGENT_ROCKETMQ_ENDPOINTS")
+    rocketmq_topic: str = Field(default="knowledge-sync", min_length=1, alias="GOV_SERVICE_AGENT_ROCKETMQ_TOPIC")
+    rocketmq_group: str = Field(default="knowledge-indexer", min_length=1, alias="GOV_SERVICE_AGENT_ROCKETMQ_GROUP")
+    rocketmq_access_key: str = Field(default="", repr=False, alias="GOV_SERVICE_AGENT_ROCKETMQ_ACCESS_KEY")
+    rocketmq_secret_key: str = Field(default="", repr=False, alias="GOV_SERVICE_AGENT_ROCKETMQ_SECRET_KEY")
+    rocketmq_tls: bool = Field(default=False, alias="GOV_SERVICE_AGENT_ROCKETMQ_TLS")
     chat_image_dir: str = Field(default="data/declaration_qa/query_images", alias="GOV_SERVICE_AGENT_CHAT_IMAGE_DIR")
     chat_image_max_bytes: int = Field(default=8 * 1024 * 1024, alias="GOV_SERVICE_AGENT_CHAT_IMAGE_MAX_BYTES")
     application_material_dir: str = Field(
@@ -225,11 +230,6 @@ class GovServiceAgentSettings(BaseSettings):
     def jwt_algorithm_list(self) -> list[str]:
         """解析 JWT 算法配置为列表。"""
         return [item.strip() for item in self.jwt_algorithms.split(",") if item.strip()]
-
-    @property
-    def effective_upload_dir(self) -> Path:
-        """返回上传文件存储目录。"""
-        return Path(self.upload_dir)
 
 
 @lru_cache

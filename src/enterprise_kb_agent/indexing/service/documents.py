@@ -71,16 +71,19 @@ def process_document_index(
         if not source:
             raise ValueError("原文档已不存在，无法创建版本")
         payload = {**payload, "version_no": next_version_number(workflow, source, existing)}
-    if existing and existing.get("status") not in {"indexing", "failed"}:
-        # Rebuilding an existing content identity must not undo a later publish/unpublish/rollout decision.
+    if existing:
+        # 保留后台发布决策，重试时从暂存回执恢复，缺少目标的旧失败记录保持不可见。
+        existing_metadata = dict(existing.get("metadata") or {})
+        previous_receipt = existing_metadata.get(INGESTION_KEY) or {}
+        status = existing["status"]
+        if status in {"indexing", "failed"}:
+            status = previous_receipt.get("target_status") or "draft"
         payload = {
             **payload,
-            "status": existing["status"],
+            "status": status,
             "rollout_percent": existing.get("rollout_percent", payload.get("rollout_percent", 100)),
             "change_note": existing.get("change_note", payload.get("change_note", "")),
         }
-        existing_metadata = dict(existing.get("metadata") or {})
-        previous_receipt = existing_metadata.get(INGESTION_KEY) or {}
         if payload.get("base_document_id") or previous_receipt.get("request_hash") == receipt["request_hash"]:
             dates = {}
             for key in ("effective_start_time", "effective_end_time"):
@@ -138,6 +141,9 @@ def process_document_index(
     parsed_metadata = extract_document_metadata(content, title=title, source_url=source_url)
     metadata = {**parsed_metadata, **source_metadata(payload.get("metadata"))}
     metadata[INGESTION_KEY] = {**receipt, "content_hash": content_hash(content)}
+    if payload.get("sync"):
+        # BIGINT 以字符串返回给前端，避免 JavaScript 舍入较大的 LSN。
+        metadata[INGESTION_KEY]["source_revision"] = str(payload["sync"]["revision"])
     if parse_metadata:
         metadata["document_parse"] = sanitize_metadata(parse_metadata)
     requested_chunking_strategy = normalize_chunking_strategy(

@@ -2576,41 +2576,6 @@ select {
 /* ============================================================
    上传队列
    ============================================================ */
-.upload-queue {
-  display: grid;
-  gap: 6px;
-  max-height: 190px;
-  overflow: auto;
-}
-
-.upload-queue-item {
-  display: grid;
-  grid-template-columns: 8px minmax(0, 1fr);
-  align-items: start;
-  gap: 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-alt);
-  padding: 10px 12px;
-  transition: border-color .15s;
-}
-
-.upload-queue-item strong {
-  display: block;
-  font-size: 13px;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
-}
-
-.upload-queue-item code {
-  display: block;
-  margin-top: 4px;
-  color: var(--text-muted);
-  font-size: 11px;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
 .etl-progress {
   display: grid;
   gap: 5px;
@@ -2727,25 +2692,6 @@ select {
 :root[data-theme="dark"] .composer-image img {
   background: #050505;
 }
-
-.upload-state-dot {
-  width: 8px;
-  height: 8px;
-  margin-top: 4px;
-  border-radius: 50%;
-  background: var(--text-muted);
-  flex-shrink: 0;
-}
-
-.upload-queue-item.running .upload-state-dot,
-.upload-queue-item.indexing .upload-state-dot,
-.upload-queue-item.pending .upload-state-dot {
-  background: #f59e0b;
-  animation: pulse 1.2s ease-in-out infinite;
-}
-
-.upload-queue-item.succeeded .upload-state-dot { background: #16a34a; }
-.upload-queue-item.failed .upload-state-dot    { background: #dc2626; }
 
 .timeline,
 .sources {
@@ -3191,7 +3137,7 @@ select {
 .library-workspace {
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
+  grid-template-columns: minmax(0, 1fr);
   overflow: hidden;
 }
 
@@ -3254,30 +3200,13 @@ select {
 .status-label.status-failed { background: var(--danger-bg); color: var(--danger-text); }
 .status-label.large { padding: 5px 8px; font-size: 11px; }
 
-.upload-workbench {
-  min-width: 0;
-  min-height: 0;
-  display: grid;
-  align-content: start;
-  gap: 12px;
-  padding: 22px;
-  overflow: auto;
-  border-left: 1px solid var(--border-light);
-  background: var(--bg-alt);
-}
+.library-source { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .workbench-heading,
 .version-section-heading { justify-content: space-between; padding-bottom: 7px; }
 .workbench-heading h2,
 .version-section-heading h2 { font-size: 15px; letter-spacing: 0; }
-.upload-workbench label { display: grid; gap: 5px; color: var(--text-secondary); font-size: 11px; font-weight: 700; }
-.file-picker { min-height: 58px; display: flex; align-items: center; justify-content: center; gap: 8px; border-style: dashed; background: var(--bg); }
-.selected-files { display: grid; gap: 3px; }
-.selected-files > span { display: flex; justify-content: space-between; gap: 8px; color: var(--text-secondary); font-size: 11px; }
-.selected-files small { color: var(--text-muted); }
 .workbench-status { color: var(--text-tertiary); font-size: 11px; overflow-wrap: anywhere; }
-.compact-upload-queue { max-height: none; }
-.compact-upload-queue .upload-queue-item { padding: 8px 0; border-bottom: 1px solid var(--border-light); }
 
 .management-empty {
   min-height: 240px;
@@ -3314,8 +3243,7 @@ select {
 .version-actions button,
 .version-editor-actions button { display: inline-flex; align-items: center; gap: 6px; }
 .rollout-control input { width: 220px; padding: 0; }
-.version-create-area { display: grid; gap: 11px; padding-top: 24px; }
-.version-create-area textarea { width: 100%; }
+.version-history { display: grid; gap: 11px; padding-top: 24px; }
 .version-result { display: flex; align-items: flex-start; gap: 7px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border-light); color: var(--text-tertiary); font-size: 12px; }
 .version-result svg { flex: 0 0 auto; margin-top: 2px; color: var(--success-text); }
 
@@ -3328,14 +3256,12 @@ select {
     grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
   }
   .workspace.sidebar-collapsed { grid-template-columns: 0 minmax(0, 1fr); }
-  .library-workspace { grid-template-columns: minmax(0, 1fr) 310px; }
   .version-workspace { grid-template-columns: 270px minmax(0, 1fr); }
 }
 
 @media (max-width: 980px) {
   .library-workspace { grid-template-columns: minmax(0, 1fr); overflow: auto; }
   .library-table-wrap { min-height: 420px; overflow: auto; }
-  .upload-workbench { min-height: 420px; border-top: 1px solid var(--border-light); border-left: 0; }
   .version-workspace { grid-template-columns: 240px minmax(0, 1fr); }
 }
 
@@ -3386,7 +3312,6 @@ select {
   .library-row { grid-template-columns: minmax(150px, 1fr) 82px; }
   .library-table-head span:nth-child(3),
   .library-row > span:nth-child(3) { display: none; }
-  .upload-workbench { padding: 18px 16px; }
   .version-editor-title { align-items: flex-start; }
   .chat-empty-state h1 { font-size: 19px; }
 }

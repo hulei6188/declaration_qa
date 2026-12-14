@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from uuid import uuid4
+
 from fastapi import Depends, HTTPException, Query, Response, status
 
 from enterprise_kb_agent.api.auth import RequestContext, require_evaluation_admin
@@ -26,7 +28,7 @@ from enterprise_kb_agent.api.server.dependencies import auth_context
 from enterprise_kb_agent.api.server.knowledge_admin import ensure_knowledge_base_fresh
 from enterprise_kb_agent.api.server.knowledge_admin import create_version
 from enterprise_kb_agent.api.schemas import DocumentVersionRequest
-from enterprise_kb_agent.api.server.runtime import evaluation_queue, index_job_store, index_queue, settings, workflow
+from enterprise_kb_agent.api.server.runtime import evaluation_queue, require_index_store, settings, workflow
 from enterprise_kb_agent.application.evals.candidates import mine_candidates
 from enterprise_kb_agent.application.evals.comparison import compare_runs
 from enterprise_kb_agent.application.prompts import AGENT_PROMPT_VERSION
@@ -321,7 +323,7 @@ def register_evaluation_routes(app):
                 "effective_end_time": None,
                 "metadata": {"source": "badcase", "candidate_id": candidate_id},
             }
-        job = index_job_store.create_index_job(
+        require_index_store().create_index_job(
             job_type="document_index",
             payload={
                 "input_type": "text", "document_id": new_document_id,
@@ -336,7 +338,6 @@ def register_evaluation_routes(app):
                 "metadata": version_payload.get("metadata") or {},
             },
         )
-        index_queue.enqueue(job["job_uid"])
         try:
             updated = workflow.audit_store.publish_knowledge_draft(candidate_id=candidate_id, document_id=new_document_id)
         except ValueError as exc:

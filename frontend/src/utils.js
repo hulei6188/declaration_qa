@@ -18,13 +18,6 @@ export function escapeHtml(value) {
     .replaceAll('"', '&quot;');
 }
 
-export function formatBytes(value) {
-  const size = Number(value || 0);
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / 1024 / 1024).toFixed(1)} MB`;
-}
-
 export function formatMetric(value) {
   if (value === null || value === undefined) return '-';
   return `${Math.round(Number(value) * 100)}%`;
@@ -188,29 +181,6 @@ export function fetchDocuments() {
   return requestJson('/api/declaration-qa/knowledge/documents');
 }
 
-export function uploadTextDocument(title, content, regionCode, policyVersion, chunkingStrategy) {
-  return request('/api/declaration-qa/knowledge/documents', {
-    method: 'POST',
-    body: JSON.stringify({
-      title,
-      content,
-      region_code: regionCode || '340000',
-      policy_version: policyVersion || '2025',
-      chunking_strategy: chunkingStrategy,
-    }),
-  });
-}
-
-export function uploadFileDocuments(files, title, regionCode, policyVersion, chunkingStrategy) {
-  const form = new FormData();
-  files.forEach((file) => form.append('files', file));
-  form.append('title', title || '');
-  form.append('region_code', regionCode || '340000');
-  form.append('policy_version', policyVersion || '2025');
-  form.append('chunking_strategy', chunkingStrategy);
-  return fetch(`${API_BASE}/api/declaration-qa/knowledge/uploads`, { method: 'POST', body: form });
-}
-
 export function setDocumentStatus(documentId, action) {
   return request(`/api/declaration-qa/knowledge/documents/${documentId}/${action}`, { method: 'POST' });
 }
@@ -219,21 +189,6 @@ export function updateRollout(documentId, percent) {
   return request(`/api/declaration-qa/knowledge/documents/${documentId}/rollout`, {
     method: 'POST',
     body: JSON.stringify({ rollout_percent: Number(percent || 0) }),
-  });
-}
-
-export function createVersion(documentId, content, file = null, changeNote = '') {
-  if (file) {
-    const form = new FormData();
-    form.append('file', file);
-    form.append('change_note', changeNote || '上传文件更新');
-    return request(`/api/declaration-qa/knowledge/documents/${documentId}/versions/upload`, {
-      method: 'POST', headers: {}, body: form,
-    });
-  }
-  return request(`/api/declaration-qa/knowledge/documents/${documentId}/versions`, {
-    method: 'POST',
-    body: JSON.stringify({ content, change_note: changeNote || '前端创建新版本' }),
   });
 }
 

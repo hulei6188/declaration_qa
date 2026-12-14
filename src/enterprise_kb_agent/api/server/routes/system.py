@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from enterprise_kb_agent.api.server.runtime import index_queue, settings, workflow
+from enterprise_kb_agent.api.server.runtime import settings, workflow
 from enterprise_kb_agent.core.runtime import production_readiness_errors
 
 
@@ -45,7 +45,8 @@ def register_system_routes(app):
             "auth_required": settings.effective_auth_required,
             "production_ready": not production_readiness_errors(settings),
             "production_readiness_errors": production_readiness_errors(settings),
-            "index_queue_backend": index_queue.backend,
+            "index_queue_backend": "rocketmq" if settings.rocketmq_endpoints else "unconfigured",
+            "sync_poll_seconds": settings.sync_poll_seconds if settings.sync_feed_url else None,
         }
 
     @app.post("/api/declaration-qa/admin/init-schema")

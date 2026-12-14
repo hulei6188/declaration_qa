@@ -1,4 +1,4 @@
-"""Document change detection shared by uploads and version updates."""
+"""知识源快照和文档版本共用的增量检测。"""
 
 from __future__ import annotations
 
@@ -64,22 +64,6 @@ def ingestion_receipt(payload: dict, settings, *, input_hash: str) -> dict:
         "config_hash": fingerprint({key: getattr(settings, key, None) for key in CONFIGURATION_KEYS}),
         "complete": False,
     }
-
-
-def stable_text_document_id(payload: dict) -> str:
-    return f"doc-{fingerprint({'type': 'text', **payload})[:32]}"
-
-
-def stable_version_document_id(source_document_id: str, payload: dict, *, input_hash: str) -> str:
-    identity = {
-        "source_document_id": source_document_id,
-        "input_hash": input_hash,
-        "title": payload.get("title"),
-        "policy_version": payload.get("policy_version"),
-        "filename": payload.get("filename"),
-        "metadata": source_metadata(payload.get("metadata")),
-    }
-    return f"doc-{fingerprint(identity)[:32]}"
 
 
 def indexed_document_record(workflow, document_id: str) -> dict | None:

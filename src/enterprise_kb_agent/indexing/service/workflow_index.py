@@ -94,7 +94,7 @@ def index_document_for_workflow(
         stage_callback("completed", 100, "文档和检索索引已同步", {"chunks": chunks_indexed})
         return chunks_indexed
     except Exception:
-        # A failed version stays unavailable; the previous version has a different document ID.
+        # 源事件会原地覆盖文档，失败时隐藏不完整的索引并保留发布目标供重试使用。
         try:
             workflow.rag_engine.delete_document(document.id)
         except Exception:
@@ -121,6 +121,10 @@ def document_variant(
     """返回携带 ETL 可见性元数据的文档副本。"""
     metadata = {
         **document.metadata,
+        INGESTION_KEY: {
+            **(document.metadata.get(INGESTION_KEY) or {}),
+            "target_status": document.status or "published",
+        },
         "doc_status": status,
         "knowledge_revision": revision,
         "etl_task_id": task_id,

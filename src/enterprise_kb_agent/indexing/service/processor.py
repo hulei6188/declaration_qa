@@ -24,7 +24,6 @@ def process_index_job(
     job_store: IndexJobStore,
     settings: GovServiceAgentSettings,
     retries_remaining: int = 0,
-    raise_on_error: bool = False,
 ) -> dict[str, Any]:
     """执行索引任务并更新任务状态。"""
     item = job_store.get_index_job(job_uid)
@@ -36,6 +35,9 @@ def process_index_job(
         key: value for key, value in payload.items()
         if key not in {"etl", "retry", "outcome", "skipped", "chunks_indexed", "documents_indexed", "attachments", "message", "content_hash"}
     }
+    # 重试读取原始快照。正文只保留一份，避免每一阶段把大文档重复存入 JSONB。
+    for key in ("content", "metadata", "source_snapshot"):
+        payload.pop(key, None)
     payload["input"] = job_input
     stage_history = list((payload.get("etl") or {}).get("stages") or [])
     attempt = int((payload.get("retry") or {}).get("attempts") or 0) + 1
@@ -93,7 +95,8 @@ def process_index_job(
             result = process_reindex(workflow)
         elif job_type == "document_delete":
             update_stage("delete", 40, "Document delete started", {"document_id": payload.get("document_id") or ""})
-            result = process_document_delete(job_input, workflow=workflow)
+            with document_index_lock(job_input, settings):
+                result = process_document_delete(job_input, workflow=workflow)
         else:
             raise ValueError(f"Unsupported index job type: {job_type}")
         return job_store.update_index_job(
@@ -135,18 +138,4 @@ def process_index_job(
             error_message=str(exc),
             payload=payload,
         )
-        if raise_on_error:
-            raise
         return result
-
-
-def process_index_job_inline(job_uid: str, *, workflow, job_store, settings) -> dict:
-    """Development queue uses the same bounded retries without sleeping inside an HTTP request."""
-    for remaining in range(settings.index_job_max_retries, -1, -1):
-        result = process_index_job(
-            job_uid, workflow=workflow, job_store=job_store, settings=settings,
-            retries_remaining=remaining,
-        )
-        if result["status"] != "pending":
-            return result
-    return result

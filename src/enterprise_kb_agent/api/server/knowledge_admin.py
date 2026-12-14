@@ -3,46 +3,42 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from threading import Lock
 
 from fastapi import HTTPException
 
-from enterprise_kb_agent.api.schemas import DocumentRolloutRequest, DocumentVersionRequest
+from enterprise_kb_agent.api.schemas import DocumentVersionRequest
 from enterprise_kb_agent.api.server.runtime import workflow
 from enterprise_kb_agent.indexing.changes import source_metadata
 from enterprise_kb_agent.rag.retrieval import sanitize_metadata
 
 
 _knowledge_sync_lock = Lock()
-try:
-    _knowledge_base_revision = (
-        workflow.audit_store.knowledge_base_revision()
-        if hasattr(workflow.audit_store, "knowledge_base_revision")
-        else ""
-    )
-except Exception:
-    _knowledge_base_revision = ""
+
 
 def ensure_knowledge_base_fresh(*, force: bool = False) -> None:
-    """在需要时根据知识库修订刷新 RAG 索引。"""
-    global _knowledge_base_revision
-    if not hasattr(workflow.audit_store, "knowledge_base_revision"):
+    """跨进程同步检索缓存修订，内存检索还需要重新加载已发布分块。"""
+    store = workflow.audit_store
+    engine = workflow.rag_engine
+    if not hasattr(store, "knowledge_base_revision"):
         return
-    revision = workflow.audit_store.knowledge_base_revision()
-    if not force and revision == _knowledge_base_revision:
+    if not force and store.knowledge_base_revision() == engine.cache_revision:
         return
     with _knowledge_sync_lock:
-        revision = workflow.audit_store.knowledge_base_revision()
-        if not force and revision == _knowledge_base_revision:
+        revision = store.knowledge_base_revision()
+        if not force and revision == engine.cache_revision:
             return
-        if hasattr(workflow.audit_store, "list_indexed_knowledge"):
-            documents, chunks = workflow.audit_store.list_indexed_knowledge()
-            workflow.rag_engine.load_indexed_data(documents, chunks)
-        elif hasattr(workflow.audit_store, "list_documents"):
-            documents = workflow.audit_store.list_documents()
-            workflow.rag_engine.rebuild(documents)
-        _knowledge_base_revision = revision
+        if engine.chunk_store is not None:
+            # 外部索引在线查询并按需回表，切换缓存修订即可。清理本地缓存以释放旧快照。
+            if engine.cache_store.backend == "memory":
+                engine.cache_store.clear()
+        elif hasattr(store, "list_indexed_knowledge"):
+            documents, chunks = store.list_indexed_knowledge()
+            engine.load_indexed_data(documents, chunks)
+        elif hasattr(store, "list_documents"):
+            engine.rebuild(store.list_documents())
+        engine.cache_revision = revision
 
 
 def list_document_records(status: str | None = None) -> list[dict]:
@@ -60,9 +56,7 @@ def list_document_records(status: str | None = None) -> list[dict]:
 def get_document_record(document_id: str) -> dict | None:
     """查询单条后台管理用知识文档记录。"""
     if hasattr(workflow.audit_store, "get_document_record"):
-        item = workflow.audit_store.get_document_record(document_id)
-        if item:
-            return item
+        return workflow.audit_store.get_document_record(document_id)
     for document in workflow.rag_engine.documents():
         if document.id == document_id:
             return {**document_record_from_domain(document), "raw_text": document.content, "content_type": document.content_type, "source_url": document.source_url}
@@ -89,60 +83,6 @@ def document_record_from_domain(document) -> dict:
         "metadata": sanitize_metadata(document.metadata),
         "created_at": "",
         "updated_at": "",
-    }
-
-def date_or_text(value) -> str | None:
-    """将日期对象或文本转换为接口字符串。"""
-    if not value:
-        return None
-    if hasattr(value, "isoformat"):
-        return value.isoformat()
-    return str(value)
-
-
-def set_document_status(document_id: str, status: str) -> dict:
-    """更新知识文档发布状态。"""
-    if hasattr(workflow.audit_store, "set_document_status"):
-        return workflow.audit_store.set_document_status(document_id, status)
-    document = find_rag_document(document_id)
-    if not document:
-        raise HTTPException(status_code=404, detail="Document not found")
-    workflow.rag_engine.delete_document(document_id)
-    workflow.rag_engine.index_document(replace(document, status=status))
-    return {"document_id": document_id, "status": status}
-
-
-def update_rollout(document_id: str, request: DocumentRolloutRequest) -> dict:
-    """更新文档灰度并刷新知识库。"""
-    if hasattr(workflow.audit_store, "update_document_rollout"):
-        item = workflow.audit_store.update_document_rollout(
-            document_uid=document_id,
-            rollout_percent=request.rollout_percent,
-            effective_start_time=request.effective_start_time,
-            effective_end_time=request.effective_end_time,
-        )
-        return {
-            "document_id": str(item["document_id"]),
-            "rollout_percent": int(item["rollout_percent"]),
-            "effective_start_time": date_or_text(item.get("effective_start_time")),
-            "effective_end_time": date_or_text(item.get("effective_end_time")),
-        }
-    document = find_rag_document(document_id)
-    if not document:
-        raise HTTPException(status_code=404, detail="Document not found")
-    updated = replace(
-        document,
-        rollout_percent=request.rollout_percent,
-        effective_start_time=request.effective_start_time,
-        effective_end_time=request.effective_end_time,
-    )
-    workflow.rag_engine.delete_document(document_id)
-    workflow.rag_engine.index_document(updated)
-    return {
-        "document_id": document_id,
-        "rollout_percent": request.rollout_percent,
-        "effective_start_time": date_or_text(request.effective_start_time),
-        "effective_end_time": date_or_text(request.effective_end_time),
     }
 
 
@@ -186,7 +126,7 @@ def create_refresh_payload(document_id: str, changes: dict, *, retire_other_vers
     payload = {
         "document_id": document_id,
         "version_group_uid": source.get("version_group_uid") or document_id,
-        "changes": {"status": source["status"], **changes}, "retire_other_versions": retire_other_versions,
+        "changes": changes, "retire_other_versions": retire_other_versions,
     }
     if not callable(getattr(workflow.audit_store, "get_document_chunks", None)):
         document = find_rag_document(document_id)
@@ -196,23 +136,6 @@ def create_refresh_payload(document_id: str, changes: dict, *, retire_other_vers
             snapshot = {"record": source, "chunks": [asdict(chunk) for chunk in chunks]}
             payload["source_snapshot"] = json.loads(json.dumps(snapshot, ensure_ascii=False, default=str))
     return payload
-
-
-def rollback_to_document(target_document_id: str, change_note: str) -> dict:
-    """回滚到指定文档版本并刷新知识库。"""
-    if hasattr(workflow.audit_store, "rollback_document"):
-        return workflow.audit_store.rollback_document(target_document_uid=target_document_id, change_note=change_note)
-    target = find_rag_document(target_document_id)
-    if not target:
-        raise HTTPException(status_code=404, detail="Document not found")
-    group_uid = target.version_group_uid or target.id
-    for document in list(workflow.rag_engine.documents()):
-        if (document.version_group_uid or document.id) == group_uid and document.status == "published":
-            workflow.rag_engine.delete_document(document.id)
-            workflow.rag_engine.index_document(replace(document, status="deprecated"))
-    workflow.rag_engine.delete_document(target_document_id)
-    workflow.rag_engine.index_document(replace(target, status="published", change_note=change_note))
-    return {"document_id": target_document_id, "status": "published"}
 
 
 def find_rag_document(document_id: str):

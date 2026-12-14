@@ -6,7 +6,7 @@
 
 - Agent 每次使用 `knowledge_search(query, strategy, modality)` 检索一个子问题，按证据覆盖情况迭代检索，并引用当前轮证据。
 - Milvus 向量召回与 Elasticsearch 关键词召回经 RRF 融合和重排后返回。
-- 支持文档级 ACL、组织维度过滤，以及 PDF、Office、Markdown 和图片入库。
+- 通过 Webhook、PostgreSQL CDC 行事件和分页轮询同步知识，支持文档级 ACL 与组织维度过滤。
 - PostgreSQL 持久化会话和审计。Langfuse、Ragas 与版本化评测集记录检索和回答表现。
 
 ## 架构
@@ -16,6 +16,7 @@ React Frontend
       |
 FastAPI + LangGraph Agent
       |-- knowledge_search --> ACL + Milvus + Elasticsearch + Reranker
+      |-- Knowledge sync  --> PostgreSQL outbox --> RocketMQ --> Index worker
       |-- Memory          --> PostgreSQL Checkpointer / Store
       |-- Observability   --> Langfuse
       `-- Evaluation      --> Eval PostgreSQL + RQ Worker
@@ -29,7 +30,7 @@ FastAPI + LangGraph Agent
 | API 与 Agent | FastAPI、Pydantic、LangGraph、LangChain |
 | 模型 | DeepSeek、Qwen3-VL、DashScope Embedding / Rerank |
 | 检索 | Milvus、Elasticsearch、RRF、父子上下文扩展 |
-| 数据与任务 | PostgreSQL、Redis、RQ、SQLAlchemy |
+| 数据与任务 | PostgreSQL、Redis、RocketMQ（索引）、RQ（评测）、SQLAlchemy |
 | 文档处理 | MinerU、Chonkie、PyMuPDF、Pypdf、python-calamine |
 | 可观测与评测 | Langfuse、Ragas、规则评分、独立模型裁判 |
 | 测试 | Pytest、Playwright |
@@ -59,10 +60,19 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ### 2. 启动基础设施
 
 ```powershell
-docker compose up -d postgres postgres-eval redis milvus elasticsearch
+docker compose up -d postgres postgres-eval redis milvus elasticsearch mq-proxy mq-init
 ```
 
-首次运行时初始化主库和评测库。
+本地 Compose 的 `mq-init` 等待 Broker 注册后创建 `knowledge-sync` Topic 和 `knowledge-indexer` 消费组。代理向宿主机上的 Worker 通告 `127.0.0.1:32681`。跨主机部署时，同时调整代理通告地址、端口映射与客户端地址，确保 Worker 能直接连接返回的地址。
+
+已有主库只需执行下列迁移。切换前先处理完旧 RQ 索引队列中的任务，历史任务不会自动重放。
+
+```powershell
+Get-Content .\sql\postgresql\018_knowledge_sync.sql -Raw |
+  docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U agentbase -d agentbase
+```
+
+首次运行时初始化主库和评测库，合并 SQL 已包含上述迁移。
 
 ```powershell
 Get-Content .\sql\postgresql\declaration_qa_postgresql_all.sql -Raw |
@@ -99,7 +109,7 @@ Get-Content .\sql\postgresql\declaration_qa_postgresql_all.sql -Raw |
 
 ## 关键配置
 
-开发环境可以使用内存检索和内联队列；生产环境应使用以下配置：
+开发环境可以使用内存检索。文档索引统一使用 PostgreSQL 和 RocketMQ 5，评测队列独立配置。生产环境示例如下。
 
 ```env
 GOV_SERVICE_AGENT_ENV=production
@@ -107,7 +117,11 @@ GOV_SERVICE_AGENT_ALLOW_IN_MEMORY_FALLBACKS=false
 
 GOV_SERVICE_AGENT_VECTOR_BACKEND=milvus
 GOV_SERVICE_AGENT_KEYWORD_BACKEND=elasticsearch
-GOV_SERVICE_AGENT_INDEX_QUEUE_BACKEND=rq
+GOV_SERVICE_AGENT_ROCKETMQ_ENDPOINTS=127.0.0.1:32681
+GOV_SERVICE_AGENT_ROCKETMQ_TOPIC=knowledge-sync
+GOV_SERVICE_AGENT_ROCKETMQ_GROUP=knowledge-indexer
+GOV_SERVICE_AGENT_SYNC_FEED_URL=
+GOV_SERVICE_AGENT_SYNC_POLL_SECONDS=300
 
 GOV_SERVICE_AGENT_EVALUATION_ENABLED=true
 GOV_SERVICE_AGENT_EVAL_DATABASE_URL=postgresql+psycopg://eval_user:password@eval-db/enterprise_kb_agent_eval
@@ -142,37 +156,66 @@ LANGFUSE_BASE_URL=http://localhost:3000
 图片与 OCR 分支按各自子问题判断；同轮中输入、权限过滤和检索参数相同的底层任务可复用结果。
 旧的 `queries` 数组不再作为工具入参接受，历史调用记录仍可展示和参与评测。
 
-前端“文件库”支持单文件、批量文件和文本入库。默认使用 Chonkie 结构分块，也支持父子分块和层级分块。
+### 知识源增量同步
 
-重建全部知识索引：
-
-```powershell
-Invoke-RestMethod -Method Post `
-  -Uri http://127.0.0.1:8010/api/declaration-qa/knowledge/reindex
-```
-
-MinerU 用于复杂 PDF 和 Office 文档解析，是可选组件；未启用时会按配置回退到本地解析器。
-
-### 文档变更、去重与失败恢复
-
-文件上传、文本入库和版本更新共用任务流水线：
+文档正文由源系统维护。文件库支持按名称、来源或外部 ID 检索，版本管理保留发布、下线、灰度和已有历史版本的对比与回滚。手动文件上传、粘贴入库、手动创建版本的接口已移除。聊天图片独立处理。
 
 ```text
-上传 / 提交版本
-  → 队列 → 内容哈希、元数据和处理配置比对
-  → 无变化：返回已有文档，记录跳过状态
-  → 有变化：解析 / 分块 → Embedding → 数据库、向量索引、全文索引同步
-  → 全部写入成功后记录完成；失败按配置重试，耗尽后等待人工处理
+Webhook / PostgreSQL CDC 行事件 ─┐
+分页变更接口（默认每 5 分钟） ───┴→ PostgreSQL 任务与待投递记录 → RocketMQ → 索引 Worker
+                                                                      ↓
+                                      文档去重 → 分块与向量化 → PostgreSQL / Milvus / ES
 ```
 
-- 重复文件在解析和 Embedding 之前去重。文本入库使用稳定文档 ID；同一来源版本的相同更新也复用同一版本 ID。权限元数据、分块配置或 Embedding 配置变化不会被误判为无变化。
-- “版本管理”可以填写完整新内容，也可以上传替换文件。文件更新接口为 `POST /knowledge/documents/{document_id}/versions/upload`，使用 multipart 的 `file`，可选 `title`、`policy_version`、`change_note`。新版本继承原文档版本组和 ACL，以草稿入库；内容无变化时返回已有版本。RQ 模式应以任务完成后的 `payload.document_id`、`version_no` 和 `skipped` 为准。
-- 发布、下线、灰度调整与回滚同样返回 `job_id`，通过任务同步 PostgreSQL、Milvus 和 Elasticsearch。前端等待任务完成后显示结果，避免数据库状态已变更而检索索引仍保留旧状态。
-- `GET /index-jobs/{job_id}` 返回处理阶段、内容哈希、跳过结果及 `payload.retry` 中的尝试次数和失败原因。`POST /index-jobs/{job_id}/retry` 可重新处理已结束的任务；排队或执行中的任务不能重复投递。前端支持重试失败任务和继续查看后台任务进度。
-- RQ 默认最多自动重试 3 次，间隔为 10、30、90 秒，可用 `GOV_SERVICE_AGENT_INDEX_JOB_MAX_RETRIES` 和 `GOV_SERVICE_AGENT_INDEX_JOB_RETRY_INTERVAL_SECONDS` 调整。内联开发模式使用相同重试上限，立即重试。最终失败保留在任务表；RQ 的失败任务保留 7 天供排查。
-- 去重记录只在所有索引写入成功后生效。处理同一文档或版本组的任务会串行执行，失败版本不会因残留哈希被跳过；新版本处理失败时，上一版本仍可使用。
+API 与 Worker 使用同一主库和索引配置。使用 `python -m enterprise_kb_agent.indexing.worker` 或 `./restart-app.bat worker` 启动常驻进程，它同时负责轮询、发送和消费。`--poll-once` 只补拉一轮并持久化，投递和消费仍由常驻 Worker 完成。RocketMQ 使用独立的普通消息 Topic。生产环境可配置 `GOV_SERVICE_AGENT_ROCKETMQ_ACCESS_KEY`、`GOV_SERVICE_AGENT_ROCKETMQ_SECRET_KEY` 和 `GOV_SERVICE_AGENT_ROCKETMQ_TLS`。
 
-当前增量判断以整篇文档为单位：没有变化时跳过整条处理链路，有变化时完整索引该版本。外部 Confluence、Git、数据库变更订阅尚未接入。
+#### 变更通知
+
+可信上游携带 `X-Gov-Service-Agent-API-Key` 向 `POST /api/declaration-qa/knowledge/sync/events` 提交单条事件。服务端用 `GOV_SERVICE_AGENT_INTERNAL_API_KEY` 验证服务身份。`202` 表示任务已持久化，响应中的 `job_id` 可查询进度。`upsert` 需要完整文本或 Markdown 和显式的 `metadata.acl_tokens`。全员公开请传 `["all"]`。受限知识需要 API 和 Worker 同时启用 ACL。
+
+```json
+{
+  "source": "wiki",
+  "external_id": "payroll/guide",
+  "revision": 42,
+  "operation": "upsert",
+  "title": "薪资核对流程",
+  "content": "每月第三个工作日完成核对。",
+  "metadata": {"acl_tokens": ["dept:hr"], "department": "hr"}
+}
+```
+
+删除同样需要一个更大的版本号，源系统需保留可补拉的删除事件。
+
+```json
+{"source":"wiki","external_id":"payroll/guide","revision":43,"operation":"delete"}
+```
+
+`source` 与 `external_id` 共同决定稳定文档 ID。`revision` 是同一源文档严格递增的正整数，删除后重建也要递增。同版同内容复用任务，同版不同内容返回 `409`。消费时跳过已有更新版本的事件，删除后保留版本记录，防止旧更新恢复已删除的文档。源版本与知识库管理版本独立，源同步会更新同一文档，沿用已有发布状态，不会自动创建一串草稿。
+
+#### 数据库变更与轮询补漏
+
+同一接口和轮询页还可接收 PostgreSQL CDC 行事件，可带 `payload` 外层。`op` 为 `c`、`r`、`u` 时读取 `after` 的 `id`、`title`、`content`、`metadata` 和可选 `source_url`，`d` 读取 `before.id`。`source.db`、`source.schema`、`source.table` 拼成来源，例如 `corp.public.docs`，`source.lsn` 是正整数版本号。若源端同一文档有多次变更共用 LSN，适配器需先生成递增版本，再发送上面的标准事件。数据库日志采集、Git 和 Confluence 的原生通知转换由上游负责。
+
+配置 `GOV_SERVICE_AGENT_SYNC_FEED_URL` 后，Worker 启动时立即拉取，之后按 `GOV_SERVICE_AGENT_SYNC_POLL_SECONDS` 轮询。留空时仅接收推送。可用 `GOV_SERVICE_AGENT_SYNC_FEED_TOKEN` 设置出站 Bearer 凭据。上游提供 `GET <feed>?cursor=<上页游标>&limit=100`，首次游标为空。每页最多 100 条，响应示例如下。
+
+```json
+{
+  "events": [{"source":"wiki","external_id":"payroll/guide","revision":43,"operation":"delete"}],
+  "next_cursor":"2026-12-14T09:00:00Z/43",
+  "has_more":false
+}
+```
+
+上游可用变更日志序号或 `(updated_at, 唯一变更 ID)` 作为稳定游标。有事件或还有下一页时必须推进游标。空闲时返回空数组、原游标和 `has_more=false`。每页的游标和任务在同一事务提交，失败后从最后成功页继续。Webhook 不会推进补拉游标。单次最多处理 100 页，积压可用下一轮继续补拉。
+
+#### 异步任务和失败恢复
+
+- 发布、下线、灰度、回滚、删除、全量重建和评测知识草稿入库使用同一索引队列。RocketMQ 消息仅包含任务 ID。任务正文保存在 PostgreSQL，索引按文档串行处理。请以任务完成结果为准。
+- 入库复用原始内容、业务元数据、处理配置和完整性记录。内容与处理条件未变化时跳过解析和向量计算。ACL 或正文变化会重建该篇文档的索引。
+- 投递失败后 10 秒再发，已投递但未完成的记录租约为 5 分钟。索引失败默认间隔 10、30、90 秒重试，耗尽后写入 `failed` 和 `payload.retry.dead_letter=true`。异常退出时未确认的消息可重新消费。
+- `GET /api/declaration-qa/index-jobs/{job_id}` 查看阶段与结果，`POST /api/declaration-qa/index-jobs/{job_id}/retry` 重新激活已失败的任务。源同步任务的查询和重试要求内部服务身份。排查积压可查看 `knowledge_sync_events.ready_at`、`lease_until`、`dispatch_attempts` 和 `dispatch_error`。
+- `POST /api/declaration-qa/knowledge/reindex` 用于主动重建全部已发布知识的检索索引。索引重建、变更同步与任务结果可以分别追踪。
 
 ### 知识库访问控制
 
@@ -220,7 +263,7 @@ python scripts/import_enterprise_kb.py --base-url http://127.0.0.1:8010
 python -m enterprise_kb_agent.application.evals.import_dataset materials/evaluation/enterprise-kb-v1.json
 ```
 
-导入脚本在启用鉴权时可通过 `--api-key` 接收内部服务凭据。
+导入脚本通过 `GOV_SERVICE_AGENT_INTERNAL_API_KEY` 环境变量或 `--api-key` 接收内部服务凭据。生成数据集前会等待索引完成。修改语料或权限时请同时递增清单中对应条目的 `revision`，缺省为 1。
 
 ## 评测
 
@@ -287,9 +330,9 @@ GitHub Actions 中配置 `EVAL_BASE_URL`、数据集 ID、基线 Run ID 和 `EVA
 | 流式问答 | `POST /chat/stream` |
 | 会话 | `GET /sessions` |
 | Agent Run | `GET /agent-runs/{run_id}` |
-| 文档上传 | `POST /knowledge/documents`、`POST /knowledge/upload` |
-| 文档版本 | `POST /knowledge/documents/{id}/versions` |
-| 上传更新文件 | `POST /knowledge/documents/{id}/versions/upload` |
+| 知识源通知 | `POST /knowledge/sync/events` |
+| 文档列表 | `GET /knowledge/documents` |
+| 历史版本对比 | `GET /knowledge/documents/{left}/compare/{right}` |
 | 索引任务 / 重试 | `GET /index-jobs/{id}`、`POST /index-jobs/{id}/retry` |
 | 评测数据集 | `GET/POST /evaluation/datasets` |
 | 启动评测 | `POST /evaluation/datasets/{id}/runs` |

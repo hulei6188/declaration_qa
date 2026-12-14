@@ -7,8 +7,6 @@ from atexit import register
 from enterprise_kb_agent.application.factory import create_index_job_store, create_workflow
 from enterprise_kb_agent.core.config import get_settings
 from enterprise_kb_agent.core.runtime import assert_production_ready
-from enterprise_kb_agent.indexing.queue import build_index_queue
-from enterprise_kb_agent.indexing.service.processor import process_index_job_inline as run_index_job_inline
 from enterprise_kb_agent.application.evals.judge import IndependentJudge
 from enterprise_kb_agent.application.evals.queue import build_evaluation_queue
 from enterprise_kb_agent.application.evals.runner import EvaluationRunner
@@ -24,12 +22,13 @@ register(workflow.close)
 index_job_store = create_index_job_store(workflow)
 
 
-def process_index_job_inline(job_uid: str) -> dict:
-    """以内联方式处理索引任务。"""
-    return run_index_job_inline(job_uid, workflow=workflow, job_store=index_job_store, settings=settings)
+def require_index_store():
+    """同步 API 和索引管理操作都需要持久任务表与 RocketMQ Worker。"""
+    from fastapi import HTTPException
 
-
-index_queue = build_index_queue(settings, inline_handler=process_index_job_inline, job_store=index_job_store)
+    if not settings.rocketmq_endpoints or not hasattr(index_job_store, "engine"):
+        raise HTTPException(status_code=503, detail="文档索引需要配置 PostgreSQL 和 RocketMQ")
+    return index_job_store
 
 
 def process_evaluation_inline(run_id: str, payload: dict) -> dict:

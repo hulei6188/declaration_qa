@@ -1,38 +1,93 @@
-"""RQ 索引工作进程启动入口。"""
+"""运行知识索引 Worker，补拉变更并经 RocketMQ 投递和消费。"""
 
 from __future__ import annotations
 
-import os
-from typing import Type
+import argparse
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+from sqlalchemy import create_engine
 
 from enterprise_kb_agent.core.config import get_settings
+from enterprise_kb_agent.indexing.sync.polling import poll_changes
+from enterprise_kb_agent.indexing.sync.transport import consume_one, dispatch_one, rocketmq_client
+from enterprise_kb_agent.storage.repository.sync import SyncRepository
 
 
-def select_rq_worker_class(worker_class: Type, simple_worker_class: Type, timer_death_penalty_class: Type) -> Type:
-    """选择可用的 RQ Worker 类。"""
-    if hasattr(os, "fork"):
-        return worker_class
-    simple_worker_class.death_penalty_class = timer_death_penalty_class
-    return simple_worker_class
+logger = logging.getLogger(__name__)
 
 
 def main() -> None:
-    """启动索引任务 worker。"""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--poll-once", action="store_true", help="仅补拉一轮并持久化待投递事件")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
     settings = get_settings()
-    if settings.index_queue_backend.strip().lower() != "rq":
-        raise SystemExit("GOV_SERVICE_AGENT_INDEX_QUEUE_BACKEND=rq is required to run the worker")
-    if not settings.effective_redis_url:
-        raise SystemExit("GOV_SERVICE_AGENT_REDIS_URL is required to run the worker")
+    if not settings.effective_database_url:
+        raise SystemExit("文档同步需要配置 PostgreSQL")
+    if args.poll_once and not settings.sync_feed_url:
+        raise SystemExit("请配置 GOV_SERVICE_AGENT_SYNC_FEED_URL")
+    if not args.poll_once and not settings.rocketmq_endpoints:
+        raise SystemExit("请配置 GOV_SERVICE_AGENT_ROCKETMQ_ENDPOINTS")
+    if not args.poll_once:
+        try:
+            import rocketmq  # noqa: F401
+        except ImportError as exc:
+            raise SystemExit("请安装项目依赖 rocketmq-python-client 后启动索引 Worker") from exc
+    engine = create_engine(settings.effective_database_url, pool_pre_ping=True)
+    repository = SyncRepository(engine)
+    stop = Event()
 
-    from redis import Redis
-    from rq import Queue, SimpleWorker, Worker
-    from rq.timeouts import TimerDeathPenalty
+    def poll():
+        while not stop.is_set():
+            try:
+                poll_changes(settings, repository)
+            except Exception as exc:
+                # 校验异常可能含源文档正文，日志只保留类型。
+                logger.error("变更补拉失败，保留已提交的游标 (%s)", type(exc).__name__)
+            stop.wait(settings.sync_poll_seconds)
 
-    redis = Redis.from_url(settings.effective_redis_url)
-    queue = Queue(settings.index_queue_name, connection=redis)
-    worker_class = select_rq_worker_class(Worker, SimpleWorker, TimerDeathPenalty)
-    worker = worker_class([queue], connection=redis)
-    worker.work(with_scheduler=True)
+    def relay():
+        while not stop.is_set():
+            try:
+                with rocketmq_client(settings, producer=True) as producer:
+                    while not stop.is_set():
+                        if not dispatch_one(repository, producer, settings.rocketmq_topic):
+                            stop.wait(1)
+            except Exception as exc:
+                logger.error("同步消息投递异常，稍后重连 (%s)", type(exc).__name__)
+                stop.wait(5)
+
+    try:
+        if args.poll_once:
+            poll_changes(settings, repository)
+            return
+        from enterprise_kb_agent.application.factory import create_workflow
+
+        workflow = create_workflow(settings)
+        try:
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="knowledge-sync") as pool:
+                pool.submit(relay)
+                if settings.sync_feed_url:
+                    pool.submit(poll)
+                try:
+                    while not stop.is_set():
+                        try:
+                            with rocketmq_client(settings, producer=False) as consumer:
+                                while not stop.is_set():
+                                    consume_one(consumer, repository, workflow, settings)
+                        except Exception as exc:
+                            logger.error("同步消费异常，稍后重连 (%s)", type(exc).__name__)
+                            stop.wait(5)
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    stop.set()
+        finally:
+            workflow.close()
+    finally:
+        engine.dispose()
 
 
 if __name__ == "__main__":

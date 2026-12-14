@@ -1,4 +1,4 @@
-"""Serialize updates to one document/version family while allowing unrelated uploads in parallel."""
+"""同一文档版本组串行更新，不同文档可以并行处理。"""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ _locks: dict[str, tuple[RLock, int]] = {}
 def document_index_lock(payload: dict, settings):
     identity = str(payload.get("version_group_uid") or payload.get("base_document_id") or payload.get("document_id") or "reindex")
     key = f"knowledge-index:{content_hash(identity)}"
-    if settings.index_queue_backend.strip().lower() == "rq" and settings.effective_redis_url:
+    if settings.effective_redis_url:
         from redis import Redis
 
         client = Redis.from_url(settings.effective_redis_url)

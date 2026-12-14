@@ -104,21 +104,6 @@ class ChatResponse(BaseModel):
     events: list[dict[str, Any]] = Field(default_factory=list)
 
 
-class KnowledgeDocumentRequest(BaseModel):
-    """文本知识文档入库请求模型。"""
-    title: str = Field(min_length=1, max_length=200)
-    content: str = Field(min_length=1)
-    region_code: str = Field(default="340000", min_length=2, max_length=12)
-    policy_version: str = Field(default="2025", max_length=80)
-    chunking_strategy: str = Field(default="chonkie", max_length=40)
-    source_url: str = Field(default="", max_length=500)
-    audit_node: str = Field(default="", max_length=80)
-    status: str = Field(default="published", max_length=40)
-    effective_start_time: date | None = None
-    effective_end_time: date | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
-
-
 class ApplicationMaterialUploadResponse(BaseModel):
     """申报材料上传后的服务端引用。"""
     attachment_id: str
@@ -129,29 +114,6 @@ class ApplicationMaterialUploadResponse(BaseModel):
     item_code: str = ""
     field_name: str
     material_key: str
-
-
-class KnowledgeDocumentResponse(BaseModel):
-    """知识文档入库响应模型。"""
-    document_id: str
-    chunks_indexed: int
-    job_id: str | None = None
-    skipped: bool = False
-    outcome: str = "queued"
-    content_hash: str = ""
-
-
-class KnowledgeUploadResponse(KnowledgeDocumentResponse):
-    """单文件知识上传响应模型。"""
-    filename: str
-    content_type: str
-    chunking_strategy: str = "chonkie"
-
-
-class KnowledgeBatchUploadResponse(BaseModel):
-    """批量知识上传响应模型。"""
-    total_files: int
-    documents: list[KnowledgeUploadResponse]
 
 
 class ReindexResponse(BaseModel):
@@ -234,18 +196,6 @@ class DocumentVersionRequest(BaseModel):
     content: str | None = None
     policy_version: str | None = Field(default=None, max_length=80)
     change_note: str = Field(default="", max_length=1000)
-
-
-class DocumentVersionResponse(BaseModel):
-    """知识文档版本创建响应模型。"""
-    document_id: str
-    version_group_uid: str
-    version_no: int
-    status: str
-    job_id: str | None = None
-    skipped: bool = False
-    outcome: str = "queued"
-    content_hash: str = ""
 
 
 class DocumentCompareResponse(BaseModel):

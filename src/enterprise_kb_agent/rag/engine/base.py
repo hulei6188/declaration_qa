@@ -40,6 +40,7 @@ class RAGEngine(Protocol):
     """工作流使用的通用检索和索引契约。"""
 
     cache_store: CacheStore
+    cache_revision: str
     vector_index: VectorIndex
     keyword_index: KeywordIndex | None
     chunk_store: ChunkStore | None
@@ -195,6 +196,7 @@ class BaseRAGEngine:
     ) -> None:
         """初始化共享的 provider 和存储。"""
         self.cache_store = cache_store or InMemoryCacheStore()
+        self.cache_revision = ""
         self.vector_index = vector_index
         self.embedding_provider = embedding_provider or HashEmbeddingProvider(dimension=EMBEDDING_DIMS)
         self.reranker = reranker or HeuristicReranker()
@@ -1127,6 +1129,7 @@ class BaseRAGEngine:
         """构建检索缓存键。"""
         payload = json.dumps(
             {
+                "knowledge_revision": self.cache_revision,
                 "query": normalized_query,
                 "filters": effective_filter,
                 "top_k": top_k,
@@ -1151,6 +1154,7 @@ class BaseRAGEngine:
         """构建 Agent 多查询融合缓存键。"""
         payload = json.dumps(
             {
+                "knowledge_revision": self.cache_revision,
                 "query": normalized_query,
                 "agent_queries": [
                     {

@@ -1,25 +1,18 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Check,
   File,
-  FileSearch,
   FolderOpen,
   Image,
   PanelLeftOpen,
   RefreshCw,
   Search,
-  Upload,
 } from 'lucide-react';
-import { documentRevision, escapeHtml, etlStageLabel, formatBytes } from '../utils.js';
+import { documentRevision, escapeHtml, etlStageLabel } from '../utils.js';
 
 export default function KnowledgeLibraryPane({
   documents,
   selectedDocId,
-  uploadItems,
-  uploadResult,
-  uploadInFlight,
-  onUpload,
-  onRetryUpload,
   onSelectDocument,
   onRefreshDocuments,
   sidebarCollapsed,
@@ -27,25 +20,14 @@ export default function KnowledgeLibraryPane({
 }) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
-  const [docTitle, setDocTitle] = useState('');
-  const [docContent, setDocContent] = useState('');
-  const [files, setFiles] = useState([]);
-  const [chunkingStrategy, setChunkingStrategy] = useState('chonkie');
-  const [policyVersion, setPolicyVersion] = useState('2025');
-  const fileInputRef = useRef(null);
-
   const filteredDocuments = useMemo(() => documents.filter((doc) => {
     const revision = documentRevision(doc);
-    const matchesQuery = !query.trim() || String(doc.title || '').toLowerCase().includes(query.trim().toLowerCase());
+    const matchesQuery = !query.trim() || [doc.title, doc.metadata?.sync_source, doc.metadata?.sync_external_id].some((value) => String(value || '').toLowerCase().includes(query.trim().toLowerCase()));
     const matchesFilter = filter === 'all'
       || (filter === 'published' && revision.status === 'published')
-      || (filter === 'processing' && revision.status !== 'published');
+      || (filter === 'processing' && revision.status === 'indexing');
     return matchesQuery && matchesFilter;
   }), [documents, filter, query]);
-
-  function handleUpload() {
-    onUpload(docTitle, docContent, files, chunkingStrategy, policyVersion);
-  }
 
   return (
     <section className="management-pane library-pane">
@@ -61,10 +43,9 @@ export default function KnowledgeLibraryPane({
         <div className="management-header-actions">
           <label className="management-search">
             <Search size={15} />
-            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索文件" />
+            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索文件或来源" />
           </label>
           <button className="icon-button" onClick={onRefreshDocuments} title="刷新文件" aria-label="刷新文件"><RefreshCw size={16} /></button>
-          <button className="primary" onClick={() => fileInputRef.current?.click()}><Upload size={15} />上传</button>
         </div>
       </header>
 
@@ -80,7 +61,7 @@ export default function KnowledgeLibraryPane({
       <div className="library-workspace">
         <main className="library-table-wrap">
           <div className="library-table-head">
-            <span>名称</span><span>状态</span><span>版本</span><span>政策版本</span><span>分块</span>
+            <span>名称</span><span>状态</span><span>管理版本</span><span>知识来源</span><span>分块</span>
           </div>
           <div className="library-table-body">
             {filteredDocuments.map((doc) => {
@@ -97,7 +78,7 @@ export default function KnowledgeLibraryPane({
                   <span className="library-file-name"><span className="file-type-icon"><Icon size={17} /></span><strong>{escapeHtml(doc.title || '未命名文件')}</strong></span>
                   <span><em className={`status-label status-${statusClass(revision.status)}`}>{etlStageLabel(revision.status)}</em></span>
                   <span>v{doc.version_no}</span>
-                  <span>{escapeHtml(doc.policy_version || '-')}</span>
+                  <span className="library-source" title={doc.metadata?.sync_external_id || ''}>{doc.metadata?.sync_source || doc.metadata?.source || '—'}</span>
                   <span>{doc.chunk_count || 0}</span>
                   {selected && <Check className="library-row-check" size={15} />}
                 </button>
@@ -108,45 +89,8 @@ export default function KnowledgeLibraryPane({
             )}
           </div>
         </main>
-
-        <aside className="upload-workbench">
-          <div className="workbench-heading"><div><span>知识入库</span><h2>上传与索引</h2></div><Upload size={18} /></div>
-          <label>标题（可选）<input value={docTitle} onChange={(event) => setDocTitle(event.target.value)} placeholder="默认使用文件名" /></label>
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            hidden
-            accept=".txt,.md,.csv,.pdf,.docx,.xlsx,.png,.jpg,.jpeg,.webp"
-            onChange={(event) => setFiles(Array.from(event.target.files || []))}
-          />
-          <button className="file-picker" onClick={() => fileInputRef.current?.click()}>
-            <FileSearch size={19} />
-            <span>{files.length ? `已选择 ${files.length} 个文件` : '选择一个或多个文件'}</span>
-          </button>
-          {files.length > 0 && <div className="selected-files">{files.slice(0, 4).map((file) => <span key={`${file.name}-${file.size}`}>{file.name}<small>{formatBytes(file.size)}</small></span>)}</div>}
-          <label>切分方法<select id="chunkingStrategy" value={chunkingStrategy} onChange={(event) => setChunkingStrategy(event.target.value)}><option value="chonkie">Chonkie 结构分块</option><option value="parent_child">父子分块</option><option value="hierarchical">层级分块</option></select></label>
-          <label>政策版本<input value={policyVersion} onChange={(event) => setPolicyVersion(event.target.value)} /></label>
-          <label>文本内容<textarea rows="6" value={docContent} onChange={(event) => setDocContent(event.target.value)} placeholder="不上传文件时，可直接粘贴文本" /></label>
-          <button className="primary full" onClick={handleUpload} disabled={uploadInFlight}><Upload size={15} />上传并索引</button>
-          <p className="workbench-status">{uploadResult}</p>
-          <div className="upload-queue compact-upload-queue">
-            {uploadItems.map((item, index) => <UploadQueueItem key={item.id} item={item} onRetry={() => onRetryUpload(index)} retryDisabled={uploadInFlight} />)}
-          </div>
-        </aside>
       </div>
     </section>
-  );
-}
-
-function UploadQueueItem({ item, onRetry, retryDisabled }) {
-  const progress = Math.max(0, Math.min(100, Number(item.progress || 0)));
-  return (
-    <div className={`upload-queue-item ${item.status}`}>
-      <span className="upload-state-dot" />
-      <div><strong>{escapeHtml(item.name)}</strong><code>{escapeHtml(item.message || '')}{item.chunksIndexed != null ? ` · ${item.chunksIndexed} 分块` : ''}</code><div className="etl-bar"><span style={{ width: `${progress}%` }} /></div></div>
-      {['failed', 'pending'].includes(item.status) && item.jobId && <button onClick={onRetry} disabled={retryDisabled}>{item.status === 'failed' ? '重试' : '查看进度'}</button>}
-    </div>
   );
 }
 

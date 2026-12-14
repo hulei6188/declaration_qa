@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict
 from threading import Barrier
 from types import SimpleNamespace
@@ -10,9 +11,10 @@ import pytest
 from enterprise_kb_agent.core.config import GovServiceAgentSettings
 from enterprise_kb_agent.indexing.changes import INGESTION_KEY, source_metadata
 from enterprise_kb_agent.indexing.jobs import InMemoryIndexJobStore
-from enterprise_kb_agent.indexing.queue import InlineIndexQueue, RQIndexQueue
 from enterprise_kb_agent.indexing.service.documents import process_document_index
-from enterprise_kb_agent.indexing.service.processor import process_index_job, process_index_job_inline
+from enterprise_kb_agent.indexing.service.processor import process_index_job
+from enterprise_kb_agent.indexing.sync.events import DocumentChange
+from enterprise_kb_agent.indexing.sync.transport import process_delivery
 from enterprise_kb_agent.rag.engine.in_memory import InMemoryRAGEngine
 from enterprise_kb_agent.rag.model_providers.embeddings.hash_embedding_provider import HashEmbeddingProvider
 
@@ -62,7 +64,7 @@ def ingestion(tmp_path, monkeypatch):
         GOV_SERVICE_AGENT_ATTACHMENT_INDEXING_ENABLED=False,
         GOV_SERVICE_AGENT_IMAGE_SUMMARY_ENABLED=False,
         GOV_SERVICE_AGENT_INDEX_JOB_MAX_RETRIES=2,
-        GOV_SERVICE_AGENT_UPLOAD_DIR=str(tmp_path),
+        GOV_SERVICE_AGENT_INTERNAL_API_KEY="test-sync-key",
     )
     provider = CountingEmbeddings()
     workflow = SimpleNamespace(
@@ -101,10 +103,19 @@ def version_payload(env, source_id, content, *, document_id="doc-version"):
 
 def run_job(env, payload):
     job = env.jobs.create_index_job(job_type="document_index", payload=payload)
-    return process_index_job_inline(job["job_uid"], workflow=env.workflow, job_store=env.jobs, settings=env.settings)
+    return finish_job(env, job["job_uid"])
 
 
-def test_identical_upload_skips_parser_and_embeddings(ingestion, monkeypatch):
+def finish_job(env, job_id):
+    for remaining in range(env.settings.index_job_max_retries, -1, -1):
+        job = process_index_job(job_id, workflow=env.workflow, job_store=env.jobs, settings=env.settings,
+                                retries_remaining=remaining)
+        if job["status"] != "pending":
+            return job
+    raise AssertionError("任务未进入终态")
+
+
+def test_identical_file_skips_parser_and_embeddings(ingestion, monkeypatch):
     payload = file_payload(ingestion)
     first = run_document(ingestion, payload)
     calls = ingestion.provider.calls
@@ -226,198 +237,132 @@ def test_concurrent_duplicate_jobs_embed_once(ingestion):
     assert ingestion.provider.calls == 1
 
 
-def test_rq_worker_reraises_failures_to_enable_queue_retry(ingestion, monkeypatch):
-    from enterprise_kb_agent.indexing import tasks
-    import rq
+def test_consumer_persists_backoff_before_finishing_delivery(ingestion):
+    delays = []
 
-    ingestion.provider.failures = 4
+    @contextmanager
+    def delivery(job_id):
+        yield SimpleNamespace(superseded=False, schedule=delays.append)
+
+    store = ingestion.workflow.audit_store
+    store.get_index_job = ingestion.jobs.get_index_job
+    store.update_index_job = ingestion.jobs.update_index_job
+    ingestion.provider.failures = 20
     job = ingestion.jobs.create_index_job(job_type="document_index", payload=file_payload(ingestion))
-    monkeypatch.setattr(tasks, "get_settings", lambda: ingestion.settings)
-    monkeypatch.setattr(tasks, "create_workflow", lambda settings: ingestion.workflow)
-    monkeypatch.setattr(tasks, "create_index_job_store", lambda workflow: ingestion.jobs)
-    monkeypatch.setattr(rq, "get_current_job", lambda: SimpleNamespace(retries_left=1))
-    with pytest.raises(ConnectionError):
-        tasks.process_index_job_task(job["job_uid"])
-    stored = ingestion.jobs.get_index_job(job["job_uid"])
-    assert stored["status"] == "pending"
-    assert stored["completed_at"] is None
-    assert stored["payload"]["etl"]["current_stage"] == "retry_wait"
-
-
-def test_rq_dispatch_has_bounded_retry_intervals(ingestion, monkeypatch):
-    import redis
-    import rq
-
-    captured = {}
-
-    class Queue:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def enqueue(self, *args, **kwargs):
-            captured.update(kwargs)
-            return SimpleNamespace(id="rq-job")
-
-    ingestion.settings.redis_url = "redis://127.0.0.1:6379/0"
-    monkeypatch.setattr(redis.Redis, "from_url", lambda value: object())
-    monkeypatch.setattr(rq, "Queue", Queue)
-    RQIndexQueue(ingestion.settings).enqueue("job-1")
-    assert captured["retry"].max == 2
-    assert captured["retry"].intervals == [10, 30]
-    assert captured["failure_ttl"] > 0
+    for _ in range(3):
+        process_delivery(job["job_uid"], SimpleNamespace(delivery=delivery), ingestion.workflow, ingestion.settings)
+    assert delays == [10, 30, None]
+    assert store.get_index_job(job["job_uid"])["status"] == "failed"
 
 
 @pytest.fixture
 def client(ingestion, monkeypatch):
     from fastapi.testclient import TestClient
-    from enterprise_kb_agent.api.server import dependencies, knowledge_admin, runtime
+    from enterprise_kb_agent.api.server import dependencies, knowledge_admin
     from enterprise_kb_agent.api.server.routes import knowledge
     from enterprise_kb_agent.api.server.app import create_app
 
-    queue = InlineIndexQueue(lambda uid: process_index_job_inline(uid, workflow=ingestion.workflow, job_store=ingestion.jobs, settings=ingestion.settings))
-    for module in (runtime, knowledge):
-        monkeypatch.setattr(module, "settings", ingestion.settings)
-        monkeypatch.setattr(module, "index_job_store", ingestion.jobs)
-        monkeypatch.setattr(module, "index_queue", queue)
+    monkeypatch.setattr(knowledge, "settings", ingestion.settings)
+    monkeypatch.setattr(knowledge, "index_job_store", ingestion.jobs)
+    monkeypatch.setattr(knowledge, "require_index_store", lambda: ingestion.jobs)
     monkeypatch.setattr(dependencies, "settings", ingestion.settings)
-    monkeypatch.setattr(runtime, "workflow", ingestion.workflow)
     monkeypatch.setattr(knowledge_admin, "workflow", ingestion.workflow)
     return TestClient(create_app())
 
 
-def test_api_upload_version_deduplication_and_acl_inheritance(client, ingestion):
-    data = "发布规范要求先评审再上线。".encode("utf-8")
-    original = client.post(
-        "/api/declaration-qa/knowledge/upload",
-        data={"metadata": '{"acl_tokens":["dept:tech"]}'},
-        files={"file": ("guide.txt", data, "text/plain")},
-    ).json()
-    path = f"/api/declaration-qa/knowledge/documents/{original['document_id']}/versions/upload"
-    same = client.post(path, files={"file": ("guide.txt", data, "text/plain")})
-    assert same.status_code == 200
-    assert same.json()["skipped"] is True
-    assert same.json()["document_id"] == original["document_id"]
-    updated_data = "发布规范新增上线前回滚演练。".encode("utf-8")
-    updated = client.post(path, files={"file": ("guide.txt", updated_data, "text/plain")}).json()
-    assert updated["status"] == "draft"
-    assert updated["version_no"] == 2
-    assert updated["skipped"] is False
-    duplicate = client.post(path, files={"file": ("guide.txt", updated_data, "text/plain")}).json()
-    assert duplicate["document_id"] == updated["document_id"]
-    assert duplicate["version_no"] == 2
-    assert duplicate["skipped"] is True
-    record = ingestion.workflow.audit_store.get_document_record(updated["document_id"])
-    assert record["metadata"]["acl_tokens"] == ["dept:tech"]
+def source_event(revision=1, content="发布规范要求先评审再上线。"):
+    return DocumentChange(source="wiki", external_id="guide", revision=revision, operation="upsert",
+                          title="发布规范", content=content, metadata={"acl_tokens": ["all"]})
 
 
-def test_identical_text_submission_is_idempotent(client, ingestion):
-    request = {"title": "发布规范", "content": "发布前必须完成回滚演练。"}
-    first = client.post("/api/declaration-qa/knowledge/documents", json=request).json()
-    second = client.post("/api/declaration-qa/knowledge/documents", json=request).json()
+def test_event_endpoint_accepts_only_service_snapshots_with_explicit_acl(client, ingestion, monkeypatch):
+    from enterprise_kb_agent.api.server.routes import knowledge
+
+    sent = []
+    ingestion.jobs.engine = object()
+    monkeypatch.setattr(knowledge.SyncRepository, "accept", lambda repo, change: sent.append(change) or True)
+    headers = {"X-Gov-Service-Agent-API-Key": "test-sync-key"}
+    path = "/api/declaration-qa/knowledge/sync/events"
+    event = source_event()
+    body = event.model_dump()
+    assert client.post(path, json=body).status_code == 403
+    assert client.post(path, json={**body, "metadata": {}}, headers=headers).status_code == 422
+    restricted = {**body, "metadata": {"acl_tokens": ["dept:tech"]}}
+    assert client.post(path, json=restricted, headers=headers).status_code == 409
+    response = client.post(path, json=body, headers=headers)
+    assert response.status_code == 202
+    assert response.json() == {"job_id": event.job_id, "document_id": event.document_id, "duplicate": False}
+    assert sent == [event]
+
+
+def test_unchanged_source_revision_skips_embedding(ingestion):
+    first = run_document(ingestion, source_event().job_payload())
+    second = run_document(ingestion, source_event(2).job_payload())
     assert first["document_id"] == second["document_id"]
     assert second["skipped"] is True
     assert ingestion.provider.calls == 1
 
 
-def test_queue_dispatch_failure_can_be_retried_from_api(client, ingestion, monkeypatch):
+def test_retry_does_not_enqueue_an_active_job(client, ingestion, monkeypatch):
     from enterprise_kb_agent.api.server.routes import knowledge
 
-    queue = knowledge.index_queue
-
-    class UnavailableQueue:
-        backend = "rq"
-
-        def enqueue(self, job_uid):
-            raise ConnectionError("queue temporarily unavailable")
-
-    monkeypatch.setattr(knowledge, "index_queue", UnavailableQueue())
-    response = client.post("/api/declaration-qa/knowledge/documents", json={"title": "恢复验证", "content": "恢复后重新检查发布规范。"}).json()
-    job_id = response["job_id"]
-    failed = client.get(f"/api/declaration-qa/index-jobs/{job_id}").json()
-    assert failed["status"] == "failed"
-    assert failed["payload"]["retry"]["failed_stage"] == "queue"
-    monkeypatch.setattr(knowledge, "index_queue", queue)
-    retried = client.post(f"/api/declaration-qa/index-jobs/{job_id}/retry").json()
-    assert retried["status"] == "succeeded"
-    assert retried["payload"]["retry"]["manual_retries"] == 1
-
-
-def test_retry_does_not_enqueue_an_active_job(client, ingestion):
+    ingestion.jobs.engine = object()
+    monkeypatch.setattr(knowledge.SyncRepository, "retry", lambda repo, job_id: False)
     job = ingestion.jobs.create_index_job(job_type="document_index", payload=file_payload(ingestion))
     response = client.post(f"/api/declaration-qa/index-jobs/{job['job_uid']}/retry")
     assert response.status_code == 409
 
 
 def test_publish_and_unpublish_synchronize_retrieval_visibility(client, ingestion):
-    original = client.post("/api/declaration-qa/knowledge/documents", json={
-        "title": "发布规范", "content": "上线必须经过代码评审。",
-    }).json()
-    version = client.post(f"/api/declaration-qa/knowledge/documents/{original['document_id']}/versions", json={
-        "content": "新版本增加蓝绿发布与自动回滚要求。",
-    }).json()
-    version_id = version["document_id"]
-    query_filter = {"doc_id": version_id}
-    assert ingestion.workflow.rag_engine.retrieve("蓝绿发布", query_filter).sources == []
-    published = client.post(f"/api/declaration-qa/knowledge/documents/{version_id}/publish")
-    assert published.status_code == 200
-    assert published.json()["status"] == "published"
-    assert ingestion.workflow.rag_engine.retrieve("蓝绿发布", query_filter).sources
-    assert ingestion.workflow.audit_store.get_document_record(version_id)["metadata"]["doc_status"] == "published"
-    unpublished = client.post(f"/api/declaration-qa/knowledge/documents/{version_id}/unpublish")
-    assert unpublished.json()["status"] == "deprecated"
-    assert ingestion.workflow.rag_engine.retrieve("蓝绿发布", query_filter).sources == []
+    payload = {**source_event().job_payload(), "status": "draft"}
+    doc_id = run_document(ingestion, payload)["document_id"]
+    query_filter = {"doc_id": doc_id}
+    assert not ingestion.workflow.rag_engine.retrieve("发布规范", query_filter).sources
+    for action, expected in [("publish", "published"), ("unpublish", "deprecated")]:
+        response = client.post(f"/api/declaration-qa/knowledge/documents/{doc_id}/{action}").json()
+        assert response["status"] == "indexing"
+        job = finish_job(ingestion, response["job_id"])
+        assert job["payload"]["status"] == expected
+        assert ingestion.workflow.audit_store.get_document_record(doc_id)["metadata"]["doc_status"] == expected
+        assert bool(ingestion.workflow.rag_engine.retrieve("发布规范", query_filter).sources) == (expected == "published")
 
 
 def test_failed_publish_is_retryable_without_reparsing_file(client, ingestion):
-    original = client.post("/api/declaration-qa/knowledge/documents", json={
-        "title": "发布恢复", "content": "发布之前完成检查。", "status": "draft",
-    }).json()
+    original = run_document(ingestion, {**file_payload(ingestion), "status": "draft"})
     ingestion.provider.failures = 20
     pending = client.post(f"/api/declaration-qa/knowledge/documents/{original['document_id']}/publish").json()
-    job_id = pending["job_id"]
-    failed = client.get(f"/api/declaration-qa/index-jobs/{job_id}").json()
-    assert failed["status"] == "failed"
+    assert finish_job(ingestion, pending["job_id"])["status"] == "failed"
     ingestion.provider.failures = 0
-    retried = client.post(f"/api/declaration-qa/index-jobs/{job_id}/retry").json()
+    retried = finish_job(ingestion, pending["job_id"])
     assert retried["status"] == "succeeded"
     assert retried["payload"]["status"] == "published"
     assert ingestion.workflow.rag_engine.retrieve("发布检查", {"doc_id": original["document_id"]}).sources
 
 
-def test_configuration_rebuild_does_not_turn_published_version_into_draft(client, ingestion):
-    original = client.post("/api/declaration-qa/knowledge/documents", json={
-        "title": "发布保留", "content": "原版要求完成检查。",
-    }).json()
-    path = f"/api/declaration-qa/knowledge/documents/{original['document_id']}/versions"
-    request = {"content": "新版要求检查并记录回滚演练结果。"}
-    version = client.post(path, json=request).json()
-    version_id = version["document_id"]
-    assert client.post(f"/api/declaration-qa/knowledge/documents/{version_id}/publish").json()["status"] == "published"
-    client.post(f"/api/declaration-qa/knowledge/documents/{version_id}/rollout", json={
+def test_configuration_rebuild_preserves_rollout_and_publication(client, ingestion):
+    doc_id = run_document(ingestion, source_event().job_payload())["document_id"]
+    change = client.post(f"/api/declaration-qa/knowledge/documents/{doc_id}/rollout", json={
         "rollout_percent": 25, "effective_end_time": "2027-12-31",
-    })
+    }).json()
+    finish_job(ingestion, change["job_id"])
     ingestion.settings.embedding_model = "updated-embedding-model"
-    repeated = client.post(path, json=request).json()
-    assert repeated["document_id"] == version_id
+    repeated = run_document(ingestion, source_event(2).job_payload())
     assert repeated["status"] == "published"
     assert repeated["outcome"] == "reindexed"
-    assert ingestion.workflow.audit_store.get_document_record(version_id)["rollout_percent"] == 25
-    assert ingestion.workflow.audit_store.get_document_record(version_id)["metadata"]["effective_end_time"] == "2027-12-31"
+    record = ingestion.workflow.audit_store.get_document_record(doc_id)
+    assert record["rollout_percent"] == 25
+    assert record["metadata"]["effective_end_time"] == "2027-12-31"
 
 
 def test_rollout_retry_restores_publication_and_updates_chunk_dates(client, ingestion):
-    original = client.post("/api/declaration-qa/knowledge/documents", json={
-        "title": "灰度恢复", "content": "灰度发布时检查服务状态。",
-    }).json()
+    original = run_document(ingestion, source_event().job_payload())
     ingestion.provider.failures = 20
     response = client.post(f"/api/declaration-qa/knowledge/documents/{original['document_id']}/rollout", json={
         "rollout_percent": 40, "effective_start_time": "2026-01-01", "effective_end_time": "2027-12-31",
     }).json()
-    job_id = response["job_id"]
-    assert client.get(f"/api/declaration-qa/index-jobs/{job_id}").json()["status"] == "failed"
+    assert finish_job(ingestion, response["job_id"])["status"] == "failed"
     ingestion.provider.failures = 0
-    retried = client.post(f"/api/declaration-qa/index-jobs/{job_id}/retry").json()
-    assert retried["status"] == "succeeded"
+    assert finish_job(ingestion, response["job_id"])["status"] == "succeeded"
     record = ingestion.workflow.audit_store.get_document_record(original["document_id"])
     assert record["status"] == "published"
     assert record["rollout_percent"] == 40
@@ -430,15 +375,12 @@ def test_in_memory_publish_retry_preserves_indexed_chunks(client, ingestion):
     from enterprise_kb_agent.storage.audit import InMemoryAuditStore
 
     ingestion.workflow.audit_store = InMemoryAuditStore()
-    original = client.post("/api/declaration-qa/knowledge/documents", json={
-        "title": "内存发布恢复", "content": "发布前需要完成代码检查。", "status": "draft",
-    }).json()
+    original = run_document(ingestion, {**source_event().job_payload(), "status": "draft"})
     ingestion.provider.failures = 20
     response = client.post(f"/api/declaration-qa/knowledge/documents/{original['document_id']}/publish").json()
-    job_id = response["job_id"]
-    assert client.get(f"/api/declaration-qa/index-jobs/{job_id}").json()["status"] == "failed"
+    assert finish_job(ingestion, response["job_id"])["status"] == "failed"
     ingestion.provider.failures = 0
-    assert client.post(f"/api/declaration-qa/index-jobs/{job_id}/retry").json()["status"] == "succeeded"
+    assert finish_job(ingestion, response["job_id"])["status"] == "succeeded"
     documents = client.get("/api/declaration-qa/knowledge/documents").json()
     assert documents[0]["chunk_count"] > 0
     assert ingestion.workflow.rag_engine.retrieve("发布检查", {"doc_id": original["document_id"]}).sources
@@ -490,19 +432,13 @@ def test_partial_external_index_write_is_removed_and_retried(ingestion):
     assert all(chunk.metadata["doc_status"] == "published" for chunk in keywords.chunks.values())
 
 
-def test_retry_uses_original_version_input_instead_of_noop_result(client, ingestion):
-    request = {"title": "输入保留", "content": "版本更新需要保留原始请求。"}
-    original = client.post("/api/declaration-qa/knowledge/documents", json=request).json()
-    version = client.post(f"/api/declaration-qa/knowledge/documents/{original['document_id']}/versions", json={"content": request["content"]}).json()
-    assert version["skipped"] is True
-    job_id = version["job_id"]
-    stored = client.get(f"/api/declaration-qa/index-jobs/{job_id}").json()
-    submitted_id = stored["payload"]["input"]["document_id"]
-    assert submitted_id != original["document_id"]
-    original_revision = ingestion.workflow.audit_store.get_document_record(original["document_id"])["metadata"]["knowledge_revision"]
-    ingestion.settings.embedding_model = "updated-embedding-model"
-    retried = client.post(f"/api/declaration-qa/index-jobs/{job_id}/retry").json()
-    assert retried["status"] == "succeeded"
-    assert retried["payload"]["document_id"] == submitted_id
-    assert retried["payload"]["status"] == "draft"
-    assert ingestion.workflow.audit_store.get_document_record(original["document_id"])["metadata"]["knowledge_revision"] == original_revision
+def test_source_retry_does_not_republish_a_deprecated_document(ingestion):
+    event = source_event()
+    run_document(ingestion, {**event.job_payload(), "status": "deprecated"})
+    ingestion.provider.failures = 4
+    changed = source_event(2, "更新后的发布规范要求完成回滚演练。")
+    result = run_job(ingestion, changed.job_payload())
+    assert result["status"] == "succeeded"
+    assert result["payload"]["input"]["content"] == changed.content
+    assert result["payload"]["status"] == "deprecated"
+    assert ingestion.workflow.audit_store.get_document_record(event.document_id)["status"] == "deprecated"

@@ -6,13 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from enterprise_kb_agent.api.schemas import ChatRequest, EvaluationDatasetRequest, KnowledgeDocumentRequest
+from enterprise_kb_agent.api.schemas import ChatRequest, EvaluationDatasetRequest
 from enterprise_kb_agent.application.routing import StaticIntentRouter
 from enterprise_kb_agent.application.tools import ToolExecutionContext
 from enterprise_kb_agent.application.tools.knowledge import KnowledgeSearchInput
 from enterprise_kb_agent.application.workflow import GovServiceAgentWorkflow
 from enterprise_kb_agent.core.config import GovServiceAgentSettings
 from enterprise_kb_agent.indexing.service.documents import process_document_index
+from enterprise_kb_agent.indexing.sync.events import DocumentChange
 from enterprise_kb_agent.rag.access import StaticPrincipalDirectory, normalize_acl_tokens
 from enterprise_kb_agent.rag.engine.in_memory import InMemoryRAGEngine
 
@@ -91,9 +92,9 @@ def corpus_workflow():
         payload = importer.document_payload(
             MANIFEST["corpus"], entry, (CORPUS_DIR / entry["file"]).read_text(encoding="utf-8")
         )
-        KnowledgeDocumentRequest.model_validate(payload)
+        event = DocumentChange.model_validate(payload)
         process_document_index(
-            {"input_type": "text", "document_id": entry["file"], **payload},
+            event.job_payload(),
             workflow=workflow,
             settings=settings,
         )
@@ -106,7 +107,8 @@ def searched_files(workflow: GovServiceAgentWorkflow, query: str, user_id: int) 
         KnowledgeSearchInput(query=query),
         ToolExecutionContext(user_id=user_id, metadata={"state": state}),
     )
-    return {source["doc_id"] for source in result["sources"]}
+    files = {doc.id: doc.metadata["source_file"] for doc in workflow.rag_engine.documents() if "source_file" in doc.metadata}
+    return {files[source["doc_id"]] for source in result["sources"]}
 
 
 def test_search_never_returns_a_document_outside_the_users_access(corpus_workflow):
@@ -133,29 +135,28 @@ def test_permission_cases_are_blocked_by_access_control_not_by_retrieval_misses(
 
 
 class FakeKnowledgeClient:
-    def __init__(self, existing: list[dict] | None = None) -> None:
-        self.records = list(existing or [])
+    def __init__(self) -> None:
+        self.jobs: dict[str, DocumentChange] = {}
         self.posted: list[dict] = []
 
     def get(self, path: str):
-        assert path == importer.DOCUMENTS_PATH
-        return list(self.records)
+        assert path.startswith("/api/declaration-qa/index-jobs/")
+        assert path.rsplit("/", 1)[-1] in self.jobs
+        return {"status": "succeeded"}
 
     def post(self, path: str, payload: dict):
-        assert path == importer.DOCUMENTS_PATH
-        KnowledgeDocumentRequest.model_validate(payload)
+        assert path == importer.EVENTS_PATH
+        event = DocumentChange.model_validate(payload)
         self.posted.append(payload)
-        document_id = f"doc-{len(self.records) + 1}"
-        self.records.append({"document_id": document_id, "status": "published", "metadata": payload["metadata"]})
-        return {"document_id": document_id, "chunks_indexed": 1, "job_id": "job"}
+        duplicate = event.job_id in self.jobs
+        assert self.jobs.setdefault(event.job_id, event) == event
+        return {"document_id": event.document_id, "job_id": event.job_id, "duplicate": duplicate}
 
 
 def test_importer_is_idempotent_and_carries_access_metadata():
-    client = FakeKnowledgeClient(
-        existing=[
-            {"document_id": "doc-other", "status": "published", "metadata": {"corpus": "another", "source_file": "eng-code-review.md"}},
-        ]
-    )
+    client = FakeKnowledgeClient()
+    other = DocumentChange(source="another", external_id="eng-code-review.md", revision=1, operation="delete")
+    client.jobs[other.job_id] = other
 
     first = importer.import_corpus(client, CORPUS_DIR)
     second = importer.import_corpus(client, CORPUS_DIR)
@@ -163,7 +164,7 @@ def test_importer_is_idempotent_and_carries_access_metadata():
     assert len(first["imported"]) == 23 and not first["skipped"]
     assert not second["imported"] and len(second["skipped"]) == 23
     assert second["document_ids"] == first["document_ids"]
-    assert "doc-other" not in first["document_ids"].values()
+    assert other.document_id not in first["document_ids"].values()
     salary = next(item for item in client.posted if item["metadata"]["source_file"] == "hr-compensation-bands.md")
     assert salary["metadata"]["acl_tokens"] == ["dept:hr"]
     assert salary["metadata"]["doc_type"] == "policy"

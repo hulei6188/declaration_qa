@@ -11,8 +11,10 @@ from enterprise_kb_agent.rag.engine.in_memory import InMemoryRAGEngine
 from enterprise_kb_agent.core.runtime import production_readiness_errors
 from enterprise_kb_agent.api.schemas import ChatRequest
 from enterprise_kb_agent.api.server.app import create_app
-from enterprise_kb_agent.api.server.runtime import settings as server_settings
-from enterprise_kb_agent.api.server.uploads import stable_upload_document_id
+from enterprise_kb_agent.api.server import knowledge_admin, runtime
+from enterprise_kb_agent.api.server.routes import knowledge
+from enterprise_kb_agent.indexing.jobs import InMemoryIndexJobStore
+from enterprise_kb_agent.indexing.sync.events import DocumentChange
 from enterprise_kb_agent.application.workflow import GovServiceAgentWorkflow
 
 
@@ -26,7 +28,7 @@ def test_production_mode_reports_missing_real_dependencies():
     assert "GOV_SERVICE_AGENT_VECTOR_BACKEND=milvus is required in production" in errors
     assert "GOV_SERVICE_AGENT_LLM_PROVIDER must use a real chat model in production" in errors
     assert "GOV_SERVICE_AGENT_EMBEDDING_PROVIDER must use a real embedding model in production" in errors
-    assert "GOV_SERVICE_AGENT_INDEX_QUEUE_BACKEND=rq is required in production" in errors
+    assert "GOV_SERVICE_AGENT_ROCKETMQ_ENDPOINTS is required in production" in errors
     assert "GOV_SERVICE_AGENT_SEED_KNOWLEDGE=false is required in production" in errors
 
 
@@ -40,41 +42,24 @@ def test_jwt_context_overrides_request_body_user_id():
     assert request.user_id == 7
 
 
-def test_upload_endpoint_parses_text_file_and_tracks_index_job(tmp_path, monkeypatch):
-    monkeypatch.setattr(server_settings, "upload_dir", str(tmp_path))
-    client = TestClient(create_app())
-
-    response = client.post(
-        "/api/declaration-qa/knowledge/upload",
-        data={
-            "title": "居住证上传测试指南",
-            "region_code": "340000",
-            "policy_version": "2025",
-        },
-        files={"file": ("guide.txt", "居住证上传测试材料包括身份证件和居住地址证明。".encode("utf-8"), "text/plain")},
-    )
-
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["document_id"].startswith("doc-")
-    assert payload["chunks_indexed"] >= 1
-    assert payload["job_id"]
-
-    job_response = client.get(f"/api/declaration-qa/index-jobs/{payload['job_id']}")
-    assert job_response.status_code == 200
-    assert job_response.json()["status"] == "succeeded"
+def test_knowledge_write_routes_require_source_events():
+    paths = create_app().openapi()["paths"]
+    assert "/api/declaration-qa/knowledge/upload" not in paths
+    assert "post" not in paths["/api/declaration-qa/knowledge/documents"]
+    assert "/api/declaration-qa/knowledge/documents/{document_id}/versions" not in paths
+    assert "202" in paths["/api/declaration-qa/knowledge/sync/events"]["post"]["responses"]
 
 
-def test_upload_document_id_is_stable_for_same_file_content():
-    first = stable_upload_document_id("重复上传测试内容".encode("utf-8"))
-    second = stable_upload_document_id("重复上传测试内容".encode("utf-8"))
+def test_source_identity_is_stable_across_updates_and_delete():
+    event = DocumentChange(source="wiki", external_id="guide", revision=1, operation="upsert",
+                           title="指南", content="测试内容", metadata={"acl_tokens": ["all"]})
+    deleted = DocumentChange(source="wiki", external_id="guide", revision=2, operation="delete")
+    assert event.document_id == deleted.document_id
+    assert event.job_id != deleted.job_id
+    assert event.document_id != event.model_copy(update={"source": "git"}).document_id
 
-    assert first == second
-    assert first.startswith("doc-")
-    assert len(first) == 36
 
-
-def test_upload_metadata_extractor_reads_real_government_document_fields():
+def test_document_metadata_extractor_reads_real_government_document_fields():
     content = """
 # 涉外收养登记流程文档
 
@@ -118,92 +103,51 @@ def test_upload_metadata_extractor_reads_real_government_document_fields():
     assert metadata["ssqd_id"] == "abc123"
 
 
-def test_reindex_and_delete_document_endpoints_are_available(tmp_path, monkeypatch):
-    monkeypatch.setattr(server_settings, "upload_dir", str(tmp_path))
+def test_reindex_and_delete_document_endpoints_enqueue_jobs(monkeypatch):
+    jobs = InMemoryIndexJobStore()
+    monkeypatch.setattr(knowledge, "require_index_store", lambda: jobs)
+    monkeypatch.setattr(knowledge, "index_job_store", jobs)
     client = TestClient(create_app())
-    upload = client.post(
-        "/api/declaration-qa/knowledge/upload",
-        data={
-            "title": "删除测试指南",
-            "region_code": "340000",
-            "policy_version": "2025",
-        },
-        files={"file": ("delete-guide.txt", "删除测试材料。".encode("utf-8"), "text/plain")},
-    ).json()
-
-    reindex = client.post("/api/declaration-qa/knowledge/reindex")
-    delete = client.delete(f"/api/declaration-qa/knowledge/documents/{upload['document_id']}")
-    retry = client.post(f"/api/declaration-qa/index-jobs/{reindex.json()['job_id']}/retry")
-
-    assert reindex.status_code == 200
-    assert reindex.json()["documents_indexed"] >= 1
-    assert retry.status_code == 200
-    assert retry.json()["retried"] is True
-    assert retry.json()["status"] == "succeeded"
-    assert delete.status_code == 200
-    assert delete.json()["deleted"] is True
+    reindex = client.post("/api/declaration-qa/knowledge/reindex").json()
+    delete = client.delete("/api/declaration-qa/knowledge/documents/doc-guide").json()
+    assert jobs.get_index_job(reindex["job_id"])["job_type"] == "knowledge_base_reindex"
+    assert jobs.get_index_job(delete["job_id"])["job_type"] == "document_delete"
+    assert jobs.get_index_job(delete["job_id"])["status"] == "pending"
 
 
-def test_knowledge_management_version_rollout_compare_and_rollback():
+def test_knowledge_management_version_rollout_compare_and_rollback(monkeypatch):
+    jobs = InMemoryIndexJobStore()
+    monkeypatch.setattr(knowledge, "require_index_store", lambda: jobs)
+    workflow = GovServiceAgentWorkflow(rag_engine=InMemoryRAGEngine())
+    monkeypatch.setattr(knowledge_admin, "workflow", workflow)
+    for uid, content, version, status in [
+        ("old", "旧版要求提交身份证件。", 1, "published"), ("new", "新版要求提交身份证件和居住证明。", 2, "draft"),
+    ]:
+        workflow.rag_engine.index_document(KnowledgeDocument(
+            id=uid, title="版本管理测试指南", content=content, version_group_uid="old", version_no=version, status=status,
+        ))
     client = TestClient(create_app())
-    created = client.post(
-        "/api/declaration-qa/knowledge/documents",
-        json={
-            "title": "版本管理测试指南",
-            "content": "版本管理测试旧版要求提交身份证件。",
-            "region_code": "340000",
-            "policy_version": "2025",
-        },
-    ).json()
-    document_id = created["document_id"]
-
-    documents = client.get("/api/declaration-qa/knowledge/documents", params={"status": "published"})
-    version = client.post(
-        f"/api/declaration-qa/knowledge/documents/{document_id}/versions",
-        json={
-            "content": "版本管理测试新版要求提交身份证件和居住证明。",
-            "change_note": "新增居住证明要求",
-        },
-    ).json()
-    compare = client.get(
-        f"/api/declaration-qa/knowledge/documents/{document_id}/compare/{version['document_id']}"
-    )
-    publish = client.post(f"/api/declaration-qa/knowledge/documents/{version['document_id']}/publish")
-    rollout = client.post(
-        f"/api/declaration-qa/knowledge/documents/{version['document_id']}/rollout",
-        json={"rollout_percent": 30},
-    )
-    rollback = client.post(
-        "/api/declaration-qa/knowledge/documents/rollback",
-        json={"target_document_id": document_id, "change_note": "回滚到旧版"},
-    )
-
-    assert documents.status_code == 200
-    assert any(item["document_id"] == document_id for item in documents.json())
-    assert version["version_no"] >= 2
-    assert version["status"] == "draft"
-    assert compare.status_code == 200
-    assert compare.json()["changed"] is True
-    assert "居住证明" in "".join(compare.json()["added"])
-    assert publish.status_code == 200
-    assert publish.json()["status"] == "published"
-    assert rollout.status_code == 200
-    assert rollout.json()["rollout_percent"] == 30
-    assert rollback.status_code == 200
-    assert rollback.json()["status"] == "published"
+    path = "/api/declaration-qa/knowledge/documents"
+    assert [doc["document_id"] for doc in client.get(path, params={"status": "published"}).json()] == ["old"]
+    compare = client.get(f"{path}/old/compare/new").json()
+    assert compare["changed"] and "居住证明" in "".join(compare["added"])
+    publish = client.post(f"{path}/new/publish").json()
+    rollout = client.post(f"{path}/new/rollout", json={"rollout_percent": 30}).json()
+    rollback = client.post(f"{path}/rollback", json={"target_document_id": "old", "change_note": "回滚到旧版"}).json()
+    assert jobs.get_index_job(publish["job_id"])["payload"]["changes"]["status"] == "published"
+    assert jobs.get_index_job(rollout["job_id"])["payload"]["changes"] == {"rollout_percent": 30}
+    assert jobs.get_index_job(rollback["job_id"])["payload"]["retire_other_versions"] is True
 
 
-def test_rag_evaluation_dataset_run_and_annotation_workflow():
+def test_rag_evaluation_dataset_run_and_annotation_workflow(monkeypatch):
     client = TestClient(create_app())
-    document = client.post(
-        "/api/declaration-qa/knowledge/documents",
-        json={
-            "title": "评估专用指南",
-            "content": "评估专用材料ABC需要提交原件扫描件，并确保页面清晰完整。",
-            "region_code": "340000",
-            "policy_version": "2025",
-        },
-    ).json()
+    engine = InMemoryRAGEngine()
+    monkeypatch.setattr(runtime.workflow, "rag_engine", engine)
+    document = KnowledgeDocument(
+        id="eval-guide", title="评估专用指南", content="评估专用材料ABC需要提交原件扫描件，并确保页面清晰完整。",
+        region_code="340000", policy_version="2025",
+    )
+    engine.index_document(document)
     dataset = client.post(
         "/api/declaration-qa/evaluation/datasets",
         json={
@@ -217,7 +161,7 @@ def test_rag_evaluation_dataset_run_and_annotation_workflow():
                     "policy_version": "2025",
                     "expected_intent": "material_requirements",
                     "expected_refused": False,
-                    "expected_doc_ids": [document["document_id"]],
+                    "expected_doc_ids": [document.id],
                     "expected_answer_keywords": ["原件扫描件"],
                     "tags": ["recall"],
                 },

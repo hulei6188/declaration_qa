@@ -3,7 +3,7 @@
 用法：
     python scripts/import_enterprise_kb.py --base-url http://127.0.0.1:8010
 
-导入是幂等的：按 ``metadata.corpus + metadata.source_file`` 识别已入库文档并跳过。
+通过源事件导入，使用清单里的 revision 作为源版本号，缺省为 1。
 文档 ID 由服务端生成，所以评测数据集必须在导入之后生成。
 """
 
@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import time
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -18,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CORPUS_DIR = ROOT / "materials" / "curated" / "enterprise_kb" / "internet-company-v1"
 DEFAULT_CURATION = ROOT / "materials" / "evaluation" / "enterprise-kb-v1-curation.json"
 DEFAULT_DATASET_OUT = ROOT / "materials" / "evaluation" / "enterprise-kb-v1.json"
-DOCUMENTS_PATH = "/api/declaration-qa/knowledge/documents"
+EVENTS_PATH = "/api/declaration-qa/knowledge/sync/events"
 ORGANIZATION_KEYS = ("space", "department", "doc_type", "owner", "tags", "acl_tokens")
 
 
@@ -65,14 +67,16 @@ def load_manifest(corpus_dir: Path) -> dict[str, Any]:
 
 
 def document_payload(corpus: str, entry: dict[str, Any], content: str) -> dict[str, Any]:
-    """构造 POST /knowledge/documents 的请求体。"""
+    """构造语料源事件。"""
     return {
         "title": entry["title"],
         "content": content,
-        "chunking_strategy": "chonkie",
-        "status": "published",
-        "effective_start_time": entry.get("effective_start_time"),
+        "source": corpus,
+        "external_id": entry["file"],
+        "operation": "upsert",
+        "revision": entry.get("revision", 1),
         "metadata": {
+            "effective_start_time": entry.get("effective_start_time"),
             "corpus": corpus,
             "source_file": entry["file"],
             **{key: entry[key] for key in ORGANIZATION_KEYS if key in entry},
@@ -80,35 +84,35 @@ def document_payload(corpus: str, entry: dict[str, Any], content: str) -> dict[s
     }
 
 
-def existing_document_ids(client: KnowledgeClient, corpus: str) -> dict[str, str]:
-    """返回该语料中已入库且已发布文档的 ``source_file -> document_id``。"""
-    output: dict[str, str] = {}
-    for record in client.get(DOCUMENTS_PATH) or []:
-        metadata = record.get("metadata") or {}
-        if metadata.get("corpus") != corpus or record.get("status") != "published":
-            continue
-        source_file = str(metadata.get("source_file") or "")
-        if source_file:
-            output.setdefault(source_file, str(record["document_id"]))
-    return output
-
-
 def import_corpus(client: KnowledgeClient, corpus_dir: Path) -> dict[str, Any]:
-    """导入语料，返回本次导入、跳过的文件和完整的文档 ID 映射。"""
+    """提交所有源事件，在生成评测数据前等候对应索引任务成功。"""
     manifest = load_manifest(corpus_dir)
     corpus = str(manifest["corpus"])
-    document_ids = existing_document_ids(client, corpus)
+    document_ids = {}
     imported: list[str] = []
     skipped: list[str] = []
+    pending = {}
     for entry in manifest["documents"]:
-        source_file = str(entry["file"])
-        if source_file in document_ids:
-            skipped.append(source_file)
-            continue
+        source_file = entry["file"]
         content = (corpus_dir / source_file).read_text(encoding="utf-8")
-        response = client.post(DOCUMENTS_PATH, document_payload(corpus, entry, content))
+        response = client.post(EVENTS_PATH, document_payload(corpus, entry, content))
         document_ids[source_file] = str(response["document_id"])
-        imported.append(source_file)
+        pending[response["job_id"]] = source_file
+        (skipped if response["duplicate"] else imported).append(source_file)
+    deadline = time.monotonic() + 1800
+    while pending:
+        for job_id in list(pending):
+            job = client.get(f"/api/declaration-qa/index-jobs/{job_id}")
+            if job["status"] in {"failed", "cancelled"}:
+                raise RuntimeError(f"{pending[job_id]} 同步失败，请检查索引任务 {job_id}")
+            if job["status"] == "succeeded":
+                if (job.get("payload") or {}).get("outcome") == "superseded":
+                    raise RuntimeError(f"{pending[job_id]} 已有更新的源版本，请更新语料清单")
+                pending.pop(job_id)
+        if pending:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"等待索引超时，仍有 {len(pending)} 个任务未完成")
+            time.sleep(2)
     return {"corpus": corpus, "imported": imported, "skipped": skipped, "document_ids": document_ids}
 
 
@@ -152,7 +156,7 @@ def build_dataset(curation: dict[str, Any], document_ids: dict[str, str]) -> dic
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8010")
-    parser.add_argument("--api-key", default="")
+    parser.add_argument("--api-key", default=os.getenv("GOV_SERVICE_AGENT_INTERNAL_API_KEY", ""))
     parser.add_argument("--corpus-dir", type=Path, default=DEFAULT_CORPUS_DIR)
     parser.add_argument("--curation", type=Path, default=DEFAULT_CURATION)
     parser.add_argument("--dataset-out", type=Path, default=DEFAULT_DATASET_OUT)

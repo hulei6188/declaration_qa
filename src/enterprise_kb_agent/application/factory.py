@@ -129,6 +129,9 @@ def create_workflow(
             rerank_top_n_per_query=settings.rerank_top_n_per_query,
             include_seed=bool(settings.seed_knowledge and not isinstance(audit_store, PostgresGovServiceAgentStore)),
         )
+    # 先读取修订再加载快照，加载期间提交的变更会在下一次请求中被检测到。
+    if hasattr(knowledge_store, "knowledge_base_revision"):
+        rag_engine.cache_revision = knowledge_store.knowledge_base_revision()
     if hasattr(knowledge_store, "list_indexed_knowledge"):
         if use_external_chunk_store:
             rag_engine.load_indexed_data(knowledge_store.list_documents(), [])
@@ -178,7 +181,6 @@ def create_workflow(
             agent_allowed_image_dirs=[
                 settings.chat_image_dir,
                 settings.attachment_asset_dir,
-                settings.upload_dir,
             ],
             agent_max_evidence_images=settings.agent_vl_max_evidence_images,
             agent_min_image_score=settings.agent_vl_min_image_score,

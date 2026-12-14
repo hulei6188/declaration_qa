@@ -39,13 +39,15 @@ def test_frontend_exposes_knowledge_chat_without_retired_actions():
     assert "/feedback" in utils
 
 
-def test_frontend_waits_long_enough_for_rq_index_jobs():
+def test_frontend_tracks_async_index_jobs_without_manual_ingestion():
     utils = (FRONTEND_ROOT / "src" / "utils.js").read_text(encoding="utf-8")
     app = (FRONTEND_ROOT / "src" / "App.jsx").read_text(encoding="utf-8")
 
     assert "export const INDEX_JOB_MAX_ATTEMPTS = 180" in utils
     assert "for (let i = 0; i < INDEX_JOB_MAX_ATTEMPTS; i++)" in app
-    assert "chunksIndexed: job.payload?.chunks_indexed || 0" in app
+    assert "await fetchIndexJob(jobId)" in app
+    assert "/knowledge/upload" not in utils
+    assert "sync_external_id" in frontend_text()
 
 
 def test_frontend_displays_empty_tool_results_without_failure_state():

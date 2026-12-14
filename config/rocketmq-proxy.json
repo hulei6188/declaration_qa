@@ -1,0 +1,5 @@
+{
+  "rocketMQClusterName": "DefaultCluster",
+  "localServeAddr": "127.0.0.1",
+  "grpcServerPort": 32681
+}

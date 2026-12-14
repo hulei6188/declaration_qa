@@ -21,6 +21,7 @@ dependencies = [
     "pymilvus==2.6.15",
     "redis==5.2.1",
     "rq==2.1.0",
+    "rocketmq-python-client==5.1.2",
     "requests==2.34.2",
     "elasticsearch==8.19.2",
     "langchain==0.3.27",

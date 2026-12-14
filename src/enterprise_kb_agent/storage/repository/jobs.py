@@ -10,23 +10,37 @@ from sqlalchemy import JSON, bindparam, text
 from enterprise_kb_agent.storage.repository.base import EngineBackedRepository
 
 
+def insert_index_job(connection, *, job_uid: str, job_type: str, payload: dict[str, Any],
+                     revision: int | None = None, event_hash: str | None = None) -> dict | None:
+    """在调用方的事务中同时写任务和 RocketMQ 待投递记录。"""
+    statement = text("""
+        INSERT INTO declaration_qa.index_jobs (job_uid, job_type, status, progress, payload)
+        VALUES (:job_uid, :job_type, 'pending', 0, :payload)
+        ON CONFLICT (job_uid) DO NOTHING RETURNING *
+    """).bindparams(bindparam("payload", type_=JSON))
+    row = connection.execute(statement, {
+        "job_uid": job_uid, "job_type": job_type, "payload": payload,
+    }).mappings().first()
+    if row is None:
+        return None
+    connection.execute(text("""
+        INSERT INTO declaration_qa.knowledge_sync_events (job_uid, document_uid, revision, event_hash)
+        VALUES (:job, :doc, :revision, :digest)
+    """), {
+        "job": job_uid, "doc": payload.get("version_group_uid") or payload.get("document_id") or "reindex",
+        "revision": revision, "digest": event_hash,
+    })
+    return dict(row)
+
+
 class IndexJobRepository(EngineBackedRepository):
     """索引任务创建、更新和查询仓储。"""
     def create_index_job(self, *, job_type: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """创建索引任务记录。"""
-        from uuid import uuid4
-
-        job_uid = uuid4().hex
-        stmt = text(
-            """
-            INSERT INTO declaration_qa.index_jobs (job_uid, job_type, status, progress, payload)
-            VALUES (:job_uid, :job_type, 'pending', 0, :payload)
-            RETURNING *
-            """
-        ).bindparams(bindparam("payload", type_=JSON))
         with self.engine.begin() as connection:
-            row = connection.execute(stmt, {"job_uid": job_uid, "job_type": job_type, "payload": payload}).mappings().first()
-        return dict(row)
+            job = insert_index_job(connection, job_uid=uuid4().hex, job_type=job_type, payload=payload)
+            if job is None:
+                raise RuntimeError("索引任务 ID 冲突")
+            return job
 
     def update_index_job(
         self,

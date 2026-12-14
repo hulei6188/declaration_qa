@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArchiveRestore,
   CheckCircle2,
@@ -7,7 +7,6 @@ import {
   RefreshCw,
   Rocket,
   Search,
-  UploadCloud,
 } from 'lucide-react';
 import { documentRevision, escapeHtml, etlStageLabel } from '../utils.js';
 
@@ -19,7 +18,6 @@ export default function VersionManagementPane({
   onRefreshDocuments,
   onSetDocumentStatus,
   onUpdateRollout,
-  onCreateVersion,
   onCompareVersion,
   onRollback,
   versionInFlight,
@@ -30,10 +28,6 @@ export default function VersionManagementPane({
   onToggleSidebar,
 }) {
   const [query, setQuery] = useState('');
-  const [versionContent, setVersionContent] = useState('');
-  const [versionFile, setVersionFile] = useState(null);
-  const [changeNote, setChangeNote] = useState('');
-  const versionFileRef = useRef(null);
   const [rolloutPercent, setRolloutPercent] = useState(100);
   const selected = documents.find((doc) => doc.document_id === selectedDocId) || null;
   const filtered = useMemo(() => documents.filter((doc) => !query.trim() || String(doc.title || '').toLowerCase().includes(query.trim().toLowerCase())), [documents, query]);
@@ -43,22 +37,9 @@ export default function VersionManagementPane({
     setRolloutPercent(Number(selected?.rollout_percent ?? 100));
   }, [selected?.document_id, selected?.rollout_percent]);
 
-  useEffect(() => {
-    setVersionContent('');
-    setVersionFile(null);
-    setChangeNote('');
-    if (versionFileRef.current) versionFileRef.current.value = '';
-  }, [selectedDocId]);
-
-  async function submitVersion() {
-    const finished = await onCreateVersion(versionContent, versionFile, changeNote);
-    if (finished) {
-      setVersionContent('');
-      setVersionFile(null);
-      setChangeNote('');
-      if (versionFileRef.current) versionFileRef.current.value = '';
-    }
-  }
+  const otherVersions = selected ? documents.filter((doc) =>
+    doc.document_id !== selectedDocId && (doc.version_group_uid || doc.document_id) === (selected.version_group_uid || selectedDocId)
+  ).sort((left, right) => right.version_no - left.version_no) : [];
 
   return (
     <section className="management-pane version-management-pane">
@@ -93,7 +74,7 @@ export default function VersionManagementPane({
           ) : (
             <>
               <div className="version-editor-title">
-                <div><span>当前文档</span><h2>{escapeHtml(selected.title || '未命名文档')}</h2><p>{escapeHtml(revision.revision)} · v{selected.version_no} · {selected.chunk_count || 0} 分块</p></div>
+                <div><span>当前文档</span><h2>{escapeHtml(selected.title || '未命名文档')}</h2><p>索引 {revision.revision} · 管理版本 v{selected.version_no} · {selected.chunk_count || 0} 分块</p></div>
                 <em className={`status-label large status-${statusClass(revision.status)}`}>{etlStageLabel(revision.status)}</em>
               </div>
 
@@ -107,21 +88,21 @@ export default function VersionManagementPane({
                 <div className="rollout-control"><input id="rolloutPercent" type="range" min="0" max="100" value={rolloutPercent} onChange={(event) => setRolloutPercent(Number(event.target.value))} disabled={versionInFlight} /><button onClick={onUpdateRollout} disabled={versionInFlight}>应用灰度</button></div>
               </section>
 
-              <section className="version-create-area">
-                <div className="version-section-heading"><div><span>新版本</span><h2>更新文档</h2></div><UploadCloud size={18} /></div>
-                <p className="workbench-status">上传更新后的文件，或填写完整的新内容。无变化会跳过；有变化会创建草稿，发布后生效。</p>
-                <input ref={versionFileRef} type="file" hidden accept=".txt,.md,.csv,.pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg,.webp" onChange={(event) => setVersionFile(event.target.files?.[0] || null)} />
-                <div className="version-editor-actions">
-                  <button onClick={() => versionFileRef.current?.click()} disabled={versionInFlight}><UploadCloud size={15} />{versionFile ? versionFile.name : '选择更新文件'}</button>
-                  {versionFile && <button onClick={() => { setVersionFile(null); if (versionFileRef.current) versionFileRef.current.value = ''; }} disabled={versionInFlight}>改用文本</button>}
-                </div>
-                <textarea rows="9" value={versionContent} onChange={(event) => setVersionContent(event.target.value)} placeholder="输入完整的新版本内容" disabled={Boolean(versionFile) || versionInFlight} />
-                <label>更新说明<input value={changeNote} maxLength={1000} onChange={(event) => setChangeNote(event.target.value)} placeholder="简述本次修改（可选）" disabled={versionInFlight} /></label>
-                <div className="version-editor-actions">
-                  <button className="primary" onClick={submitVersion} disabled={versionInFlight || (!versionFile && !versionContent.trim())}><UploadCloud size={15} />{versionInFlight ? '处理中…' : '检查并创建草稿'}</button>
-                  <button onClick={onCompareVersion} disabled={versionInFlight}><GitCompare size={15} />对比版本</button>
-                  <button onClick={onRollback} disabled={versionInFlight}><ArchiveRestore size={15} />回滚</button>
-                </div>
+              <section className="version-history">
+                <div className="version-section-heading"><div><span>文档来源</span><h2>{selected.metadata?.sync_source || selected.metadata?.source || '知识库'}</h2></div></div>
+                {selected.metadata?.sync_external_id && <p className="workbench-status">{selected.metadata.sync_external_id}
+                  {selected.metadata.ingestion?.source_revision && ` · 索引内容来自修订 ${selected.metadata.ingestion.source_revision}`}
+                  {' · 内容变更由源系统同步'}</p>}
+                {otherVersions.length > 0 && (
+                  <div className="version-editor-actions">
+                    {otherVersions.map((doc) => (
+                      <button key={doc.document_id} onClick={() => onCompareVersion(doc.document_id)} disabled={versionInFlight}>
+                        <GitCompare size={15} />与 v{doc.version_no} 对比
+                      </button>
+                    ))}
+                    <button onClick={onRollback} disabled={versionInFlight}><ArchiveRestore size={15} />回滚至当前版本</button>
+                  </div>
+                )}
               </section>
               <div className="version-result"><CheckCircle2 size={15} /><span>{docManageResult}</span></div>
               {versionRetryAvailable && <button onClick={onRetryVersion} disabled={versionInFlight}><RefreshCw size={15} />{['failed', 'cancelled'].includes(versionJobStatus) ? '重试更新任务' : '继续查看进度'}</button>}

@@ -18,7 +18,10 @@ def process_document_refresh(payload, *, workflow, job_uid="", stage_callback=No
     if record.get("status") in {"indexing", "failed"} and metadata.get("etl_task_id") != job_uid:
         raise ValueError("请先完成或重试文档索引，再调整发布状态")
     changes = dict(payload.get("changes") or {})
-    target_status = str(changes.get("status") or record["status"])
+    status = record["status"]
+    if status in {"indexing", "failed"}:
+        status = (metadata.get(INGESTION_KEY) or {}).get("target_status") or "draft"
+    target_status = str(changes.get("status") or status)
     rollout = changes.get("rollout_percent", record.get("rollout_percent", 100))
     for key in ("effective_start_time", "effective_end_time"):
         if key in changes:

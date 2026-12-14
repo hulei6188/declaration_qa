@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
+import os
+
 from enterprise_kb_agent.core.config import get_settings
-from enterprise_kb_agent.indexing.worker import select_rq_worker_class
+
+
+def select_rq_worker_class(worker_class, simple_worker_class, timer_death_penalty_class):
+    """Windows 评测进程使用不依赖 fork 的 Worker。"""
+    if hasattr(os, "fork"):
+        return worker_class
+    simple_worker_class.death_penalty_class = timer_death_penalty_class
+    return simple_worker_class
 
 
 def main() -> None:

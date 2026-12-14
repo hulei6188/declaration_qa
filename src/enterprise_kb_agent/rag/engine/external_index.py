@@ -82,7 +82,7 @@ class ExternalIndexRAGEngine(BaseRAGEngine):
 
     def promote_indexed_chunks(self, document: KnowledgeDocument, chunks: list[KnowledgeChunk]) -> int:
         """复用暂存阶段已计算的向量，更新发布版本的可见性元数据。"""
-        vectors_by_chunk_id = self._staged_vectors.get(document.id)
+        vectors_by_chunk_id = self._staged_vectors.pop(document.id, None)
         child_ids = {chunk.id for chunk in chunks if chunk.chunk_type == "child"}
         if vectors_by_chunk_id is None or set(vectors_by_chunk_id) != child_ids:
             raise RuntimeError("Staged vectors are unavailable for knowledge revision promotion")

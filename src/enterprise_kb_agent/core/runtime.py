@@ -34,8 +34,8 @@ def production_readiness_errors(settings: GovServiceAgentSettings) -> list[str]:
         errors.append("GOV_SERVICE_AGENT_EMBEDDING_PROVIDER must use a real embedding model in production")
     if settings.rerank_provider.lower() == "heuristic":
         errors.append("GOV_SERVICE_AGENT_RERANK_PROVIDER must use a real rerank provider in production")
-    if settings.index_queue_backend.lower() != "rq":
-        errors.append("GOV_SERVICE_AGENT_INDEX_QUEUE_BACKEND=rq is required in production")
+    if not settings.rocketmq_endpoints:
+        errors.append("GOV_SERVICE_AGENT_ROCKETMQ_ENDPOINTS is required in production")
     if settings.evaluation_enabled:
         if not settings.effective_evaluation_database_url:
             errors.append("GOV_SERVICE_AGENT_EVAL_DATABASE_URL is required when evaluation is enabled in production")

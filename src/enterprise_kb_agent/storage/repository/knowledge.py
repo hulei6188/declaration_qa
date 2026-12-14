@@ -206,9 +206,9 @@ class KnowledgeRepository(EngineBackedRepository):
         """返回知识库当前修订标识。"""
         with self.engine.begin() as connection:
             value = connection.execute(
-                text("SELECT COALESCE(MAX(updated_at)::text, '') FROM declaration_qa.documents")
+                text("SELECT revision FROM declaration_qa.knowledge_sync_state WHERE singleton")
             ).scalar_one()
-        return str(value or "")
+        return f"sync-{value}"
 
     def delete_document(self, document_uid: str) -> bool:
         """删除知识文档及相关片段。"""
@@ -420,7 +420,7 @@ class KnowledgeRepository(EngineBackedRepository):
     def _ensure_default_kb(self, connection) -> int:
         """确保默认知识库记录存在。"""
         existing = connection.execute(
-            text("SELECT id FROM declaration_qa.knowledge_bases WHERE name = '默认申报知识库' ORDER BY id ASC LIMIT 1")
+            text("SELECT id FROM declaration_qa.knowledge_bases WHERE name IN ('默认申报知识库', '默认政务知识库') ORDER BY id ASC LIMIT 1")
         ).mappings().first()
         if existing:
             return int(existing["id"])
