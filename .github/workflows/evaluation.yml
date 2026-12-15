@@ -16,9 +16,10 @@ jobs:
           python-version: "3.11"
       - run: pip install -r requirements-dev.txt
       - run: pytest -q tests/enterprise_kb_agent_evaluation_loop_test.py tests/enterprise_kb_agent_evaluation_schema_test.py
-      - name: Confluence attachments and ingestion regression
+      - name: Knowledge source and ingestion regression
         run: >-
           pytest -q tests/enterprise_kb_agent_confluence_attachments_test.py
+          tests/enterprise_kb_agent_dingtalk_test.py
           tests/enterprise_kb_agent_document_parser_test.py
           tests/enterprise_kb_agent_access_control_test.py
           tests/enterprise_kb_agent_ingestion_test.py

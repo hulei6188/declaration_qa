@@ -6,7 +6,7 @@
 
 - Agent 每次使用 `knowledge_search(query, strategy, modality)` 检索一个子问题，按证据覆盖情况迭代检索，并引用当前轮证据。
 - Milvus 向量召回与 Elasticsearch 关键词召回经 RRF 融合和重排后返回。
-- 通过 Confluence 原生 Webhook 与轮询、通用 Webhook、PostgreSQL CDC 行事件和分页变更接口同步知识，支持文档级 ACL 与组织维度过滤。
+- 通过 Confluence 原生 Webhook 与轮询、钉钉在线文档/知识库轮询、通用 Webhook、PostgreSQL CDC 行事件和分页变更接口同步知识，支持文档级 ACL 与组织维度过滤。
 - PostgreSQL 持久化会话和审计。Langfuse、Ragas 与版本化评测集记录检索和回答表现。
 
 ## 架构
@@ -170,6 +170,7 @@ LANGFUSE_BASE_URL=http://localhost:3000
 
 ```text
 Confluence 页面通知 / 定时轮询 ─┐
+钉钉在线文档 / 知识库定时轮询 ──┤
 Webhook / PostgreSQL CDC 行事件 ─┤
 分页变更接口（默认每 5 分钟） ───┴→ PostgreSQL 任务与待投递记录 → RocketMQ → 索引 Worker
                                                                       ↓
@@ -291,6 +292,53 @@ GOV_SERVICE_AGENT_CONFLUENCE_CONNECT_CLIENT_KEY=
 - `202` 返回 `notice_id` 和 `page_id`，表示通知已写入 `declaration_qa.confluence_webhook_inbox`。该序号仅用于标识通知，索引任务在回查后按需创建。签名通过但无需处理的事件返回 `204`。格式或页面 ID 错误返回 `400`，签名错误返回 `401`，请求体超过 1 MiB 返回 `413`，未开启返回 `404`，配置或入库不可用返回 `503`。
 - 同站点同页面的待处理通知合并。常驻 Worker 空闲时每秒检查一次，按页面 ID 向配置的站点读取当前状态。通知中的链接、正文、版本、空间和 ACL 均不用于写入。只有已同步且仍在跟踪范围内的页面才可能下线，迟到的删除通知会重新确认页面是否已恢复。`fixed` 使用统一 ACL，`inherit` 回查该页当前有效阅读权限；支持站点发出的页面权限更新通知，未覆盖的权限变化由轮询补齐。
 - 回查失败或 Worker 退出时，未确认的通知可在 5 分钟租约到期后再次领取。回查期间收到的新通知保留独立序号。轮询和推送共用页面游标、递增版本和 Outbox，避免对同一快照重复建任务。`--poll-once` 只执行轮询。
+
+#### 钉钉在线文档 / 知识库
+
+支持企业内部应用读取钉钉知识库目录中的在线文字文档（`category=ALIDOC`、`extension=adoc`），也可直接指定在线文档节点 ID。钉钉与 Confluence 可以同时启用，共用 PostgreSQL 事务任务表、RocketMQ 和检索索引；文档 ID 按来源、企业和节点区分，内容相同也不会跨来源合并权限。不需要增加数据库迁移。
+
+**应用与同步账号** 在钉钉开放平台配置企业内部应用，开通知识库读取、知识库节点读取和企业存储文件读权限，并在应用可用范围内指定一个能读取目标资料的同步账号。读取 API 的 `operatorId` 使用该账号的 **unionId**，不是 userId。将应用 AppKey、AppSecret、企业 corpId 和同步账号 unionId 配置到索引 Worker；凭据仅用于请求官方 `https://api.dingtalk.com`，不会存入索引任务。客户端在本轮同步内缓存 accessToken，过期或收到 401 时刷新；限流和服务端临时错误有次数受限的重试。
+
+```dotenv
+GOV_SERVICE_AGENT_DINGTALK_ENABLED=true
+GOV_SERVICE_AGENT_DINGTALK_APP_KEY=<企业内部应用 AppKey>
+GOV_SERVICE_AGENT_DINGTALK_APP_SECRET=<企业内部应用 AppSecret>
+GOV_SERVICE_AGENT_DINGTALK_CORP_ID=<企业 corpId>
+GOV_SERVICE_AGENT_DINGTALK_OPERATOR_UNION_ID=<同步账号 unionId>
+GOV_SERVICE_AGENT_DINGTALK_WORKSPACE_IDS=<知识库 workspaceId>,<另一知识库 workspaceId>
+GOV_SERVICE_AGENT_DINGTALK_DOCUMENT_IDS=
+GOV_SERVICE_AGENT_DINGTALK_ACL_MODE=inherit
+GOV_SERVICE_AGENT_DINGTALK_ACL_TOKENS=
+GOV_SERVICE_AGENT_ACL_ENABLED=true
+GOV_SERVICE_AGENT_ACL_DIRECTORY_FILE=/absolute/path/knowledge-directory.json
+```
+
+`WORKSPACE_IDS` 从官方知识库接口的 `workspaceId` 字段获取。只同步部分在线文档时，留空 `WORKSPACE_IDS`，把 `https://alidocs.dingtalk.com/i/nodes/<节点ID>` 中的节点 ID 填入 `DOCUMENT_IDS`。两项均支持英文逗号分隔，至少配置一项。连接器会校验知识库返回的 `corpId`，阻止跨企业混入文档。
+
+**默认逐用户继承权限** API 和 Worker 均启用 ACL，使用一致的本地用户目录。目录键是本系统登录认证后的用户 ID，`dingtalk_union_id` 是对应钉钉账号的稳定标识，不按姓名或同名部门关联。例如：
+
+```json
+{
+  "users": {
+    "1001": {"departments": ["tech/infra"], "groups": ["engineering"], "dingtalk_union_id": "<员工一 unionId>"},
+    "1002": {"departments": ["hr"], "dingtalk_union_id": "<员工二 unionId>"}
+  }
+}
+```
+
+每轮重新读取目录，并针对每个映射账号调用节点接口，带上其 `operatorId` 和 `withPermissionRole=true`。只把 `OWNER`、`MANAGER`、`EDITOR`、`DOWNLOADER`、`READER` 映射为对应的本地个人 ACL；`NONE` 和明确的无权读取结果不会授权。这样由钉钉计算知识库、文档及组关系产生的最终读取权限，不直接复制远端组名。无映射用户不被授权，重复 unionId 或损坏的目录会阻止本轮同步。全部账号不可读时写入拒绝所有用户的独立标记，不退回全员可见。
+
+`DINGTALK_ACL_TOKENS` 在继承模式可留空，填写 `group:engineering`、`dept:tech` 或个人 token 时仅进一步收窄读者。若所有同步资料确实有相同读者，可显式使用 `DINGTALK_ACL_MODE=fixed` 并配置 ACL；此模式不会逐页继承钉钉权限，只有全部资料允许知识库全员查看时才可填 `all`。不同平台的用户映射可以保存在同一个目录中。
+
+**启动与更新** 使用已有的 `./restart-app.bat worker` 或 `python -m enterprise_kb_agent.indexing.worker`。默认每 300 秒同步一次，间隔由 `GOV_SERVICE_AGENT_SYNC_POLL_SECONDS` 控制。已有 Worker 在配置后需重启。`--poll-once` 只读取一轮并提交持久任务，实际索引仍由常驻 Worker 处理。
+
+- 正文转换保留标题、段落、文本链接的显示文字、列表、引用、高亮/分栏中的嵌套文字以及文档内表格。钉钉返回的图片和 `Undefined` 等未支持块不做 OCR，跳过的类型和数量记录在文档的 `dingtalk_unsupported_blocks` 元数据中。本接入不处理在线表格（`axls`）、演示、钉盘上传文件和快捷方式，也不会下载正文中的外部链接。
+- 每轮完整枚举配置的目录，并读取正文和有效权限；正文、标题、移动位置或 ACL 改变才创建新索引任务，源时间戳不变的内容更新也会识别。读取前后核对节点修改信息，遇到并发编辑或游标竞争时重新读取。源更新时间仅作元数据，任务使用本系统的单调版本号，允许删除后恢复。
+- 只有所有配置知识库枚举成功后才核对缺失文档，并按 ID 回查；明确删除、同步账号明确失去文档读取权限、文档移出配置范围时提交删除任务。分页中断、网络错误、应用权限缺失不当作批量删除。关闭连接器或从配置中移除整个知识库/显式文档会停止跟踪并保留已导入内容，需要回收历史内容时应另行下线。
+- 权限变化不是实时校验：生效时间包括轮询、权限查询、队列和索引耗时；源端查询失败时保留上一成功快照。Worker 收到新的 ACL 后先收回旧索引中的失效权限，再构建新内容，新增读者需等新内容完整索引后才能访问。
+- 默认每轮最多检查 5000 个目录节点，每篇正文最多 10000 个块/行内元素/表格单元格，分别由 `DINGTALK_MAX_NODES` 和 `DINGTALK_MAX_BLOCKS` 控制。超过限制、正文格式不完整或权限响应未知时停止该轮，不发布截断内容。继承模式的请求量随文档数与映射用户数增长，应按企业规模调整同步范围和轮询间隔。
+
+接口契约参考钉钉官方 [获取节点列表](https://open.dingtalk.com/document/development/get-node-list)、[获取节点](https://open.dingtalk.com/document/development/get-knowledge-base-acquisition-node)、[查询块元素](https://open.dingtalk.com/document/development/api-docblocksquery) 和 [块元素数据结构](https://open.dingtalk.com/document/development/block-data-structure)。本仓库提供离线契约和检索回归；部署方仍需用本企业应用验证权限与实际资料读取。
 
 #### 通用变更通知
 

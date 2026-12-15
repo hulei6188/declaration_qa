@@ -12,6 +12,8 @@ from sqlalchemy import create_engine
 from enterprise_kb_agent.core.config import get_settings
 from enterprise_kb_agent.indexing.sync.confluence import ConfluenceSource
 from enterprise_kb_agent.indexing.sync.confluence_events import ConfluenceError
+from enterprise_kb_agent.indexing.sync.dingtalk import DingTalkSource
+from enterprise_kb_agent.indexing.sync.dingtalk_client import DingTalkError
 from enterprise_kb_agent.indexing.sync.polling import poll_changes
 from enterprise_kb_agent.indexing.sync.transport import consume_one, dispatch_one, rocketmq_client
 from enterprise_kb_agent.storage.repository.sync import SyncRepository
@@ -31,6 +33,11 @@ def main() -> None:
     sources = {}
     if settings.sync_feed_url:
         sources["变更接口"] = lambda repo: poll_changes(settings, repo)
+    if settings.dingtalk_enabled:
+        try:
+            sources["钉钉"] = DingTalkSource(settings).poll
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
     confluence = None
     if settings.confluence_base_url or settings.confluence_webhook_enabled:
         try:
@@ -39,7 +46,7 @@ def main() -> None:
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
     if args.poll_once and not sources:
-        raise SystemExit("请配置 GOV_SERVICE_AGENT_SYNC_FEED_URL 或 GOV_SERVICE_AGENT_CONFLUENCE_BASE_URL")
+        raise SystemExit("请配置通用变更接口、Confluence 或启用钉钉知识源")
     if not args.poll_once and not settings.rocketmq_endpoints:
         raise SystemExit("请配置 GOV_SERVICE_AGENT_ROCKETMQ_ENDPOINTS")
     if not args.poll_once:
@@ -57,6 +64,8 @@ def main() -> None:
             return True
         except ConfluenceError as exc:
             logger.error("Confluence 同步失败，%s", exc)
+        except DingTalkError as exc:
+            logger.error("钉钉同步失败，%s", exc)
         except Exception as exc:
             # 校验异常可能含源文档正文，日志只保留类型。
             logger.error("%s 补拉失败，保留已提交的游标 (%s)", name, type(exc).__name__)

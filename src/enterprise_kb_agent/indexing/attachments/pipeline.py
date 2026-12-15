@@ -45,6 +45,9 @@ def build_attachment_chunks_for_document(
 ) -> AttachmentIndexingResult:
     """解析、下载并抽取 Markdown 文档中的官方附件。"""
     stage_callback = stage_callback or (lambda *args, **kwargs: None)
+    if metadata.get("sync_source") == "dingtalk":
+        # 在线文档中的链接只作为正文，不把钉盘/外部地址交给匿名附件下载器。
+        return AttachmentIndexingResult(chunk_specs=[], total_count=0, success_count=0, failed_count=0)
     confluence = MANIFEST_KEY in metadata
     if confluence and metadata[MANIFEST_KEY] and not (
         settings.attachment_indexing_enabled and settings.confluence_attachments_enabled

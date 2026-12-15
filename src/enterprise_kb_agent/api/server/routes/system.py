@@ -46,7 +46,9 @@ def register_system_routes(app):
             "production_ready": not production_readiness_errors(settings),
             "production_readiness_errors": production_readiness_errors(settings),
             "index_queue_backend": "rocketmq" if settings.rocketmq_endpoints else "unconfigured",
-            "sync_poll_seconds": settings.sync_poll_seconds if settings.sync_feed_url else None,
+            "sync_poll_seconds": settings.sync_poll_seconds if (
+                settings.sync_feed_url or settings.confluence_base_url or settings.dingtalk_enabled
+            ) else None,
         }
 
     @app.post("/api/declaration-qa/admin/init-schema")

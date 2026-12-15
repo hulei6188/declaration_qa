@@ -93,7 +93,7 @@ def process_document_index(
                 value = existing.get(key) or existing_metadata.get(key)
                 dates[key] = value.isoformat() if hasattr(value, "isoformat") else value
             payload = {**payload, **dates, "metadata": {**(payload.get("metadata") or {}), **dates}}
-    if existing and (payload.get("sync") or {}).get("source") == "confluence":
+    if existing and (payload.get("sync") or {}).get("source") in {"confluence", "dingtalk"}:
         # 附件失败不能阻止收回旧权限；也不能向新增读者暴露旧版本正文。
         old_acl = set((existing.get("metadata") or {}).get("acl_tokens") or ["all"])
         new_acl = set((payload.get("metadata") or {}).get("acl_tokens") or [ACL_DENY_ALL_TOKEN])
