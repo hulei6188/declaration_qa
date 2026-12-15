@@ -162,6 +162,7 @@ def test_rag_evaluation_dataset_run_and_annotation_workflow(monkeypatch):
                     "expected_intent": "material_requirements",
                     "expected_refused": False,
                     "expected_doc_ids": [document.id],
+                    "expected_chunk_ids": [chunk.id for chunk in engine.get_document_chunks(document.id) if chunk.chunk_type == "child"],
                     "expected_answer_keywords": ["原件扫描件"],
                     "tags": ["recall"],
                 },

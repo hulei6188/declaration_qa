@@ -373,8 +373,8 @@ function DatasetCasesWorkspace({ cases, runs, onRunCase, onOpenRun, busy, runnin
                   <BaseCaseField label="政策版本" value={item.policy_version} />
                   <BaseCaseField label="业务类型" value={item.biz_type} />
                   <BaseCaseField label="申请编号" value={item.apply_id} code />
-                  <BaseCaseField label="期望文档 ID" value={item.expected_doc_ids} code />
-                  <BaseCaseField label="期望片段 ID" value={item.expected_chunk_ids} code />
+                  <BaseCaseField label="来源文档 ID（仅追溯）" value={item.expected_doc_ids} code />
+                  <BaseCaseField label="应命中的全部 chunk ID" value={item.expected_chunk_ids} code />
                   <BaseCaseField label="期望答案关键词" value={item.expected_answer_keywords} />
                   <BaseCaseField label="标签" value={item.tags} />
                   <BaseCaseField label="Reference Answer" value={item.reference_answer} wide />
@@ -478,10 +478,18 @@ function EvaluationMetricGroups({ metrics }) {
   const ragas = metrics.ragas || {};
   const ragasScores = Object.entries(ragas.scores || {});
   const judgeScores = Object.entries(metrics.judge || {});
+  const retrieval = metrics.retrieval_evaluation || {};
+  const chunkBased = retrieval.unit === 'chunk';
+  const retrievalScores = ['retrieval_recall_at_k', 'retrieval_recall_at_5', 'retrieval_recall_at_10', 'retrieval_precision_at_k', 'retrieval_hit_at_k', 'retrieval_mrr_at_10', 'retrieval_ndcg', 'retrieval_duplicate_rate']
+    .filter((name) => metrics.rules?.[name] !== undefined || metrics[name] !== undefined)
+    .map((name) => [name, metrics.rules?.[name] ?? metrics[name]]);
   return (
     <section className="evaluation-metric-groups">
-      <MetricGroup title="RAGAS" status={ragas.enabled ? `${ragas.evaluated_case_count || 0} 条已评分` : '本次未启用'} values={ragasScores} emptyText={ragas.enabled ? '没有可计算的 RAGAS 分数' : '运行时未启用 RAGAS'} />
-      <MetricGroup title="LLM Judge" status={judgeScores.length ? `${judgeScores.length} 项指标` : '无评分'} values={judgeScores} emptyText="本次没有 Judge 分数" />
+      <MetricGroup title={chunkBased ? 'Chunk 检索' : '历史检索口径'} status={chunkBased ? `${retrieval.evaluated_case_count || 0} 条有 chunk 标注 · ${retrieval.unlabeled_case_count || 0} 条未标注` : '历史结果需重新运行以使用 chunk 口径'} values={retrievalScores} emptyText="没有可计算的 chunk 检索分数" />
+      {chunkBased && <p className="hint">Recall@K = 前 K 个结果中命中的不同 chunk 数 / 应命中的全部不同 chunk 数。汇总按有标注的用例取平均；未标注用例不计入。重复结果占用排名，但不增加命中数。</p>}
+      {Object.entries(metrics.retrieval_ablation?.variants || {}).map(([variant, values]) => <MetricGroup key={variant} title={`${chunkBased ? 'Chunk' : '历史'} 消融 · ${variant}`} status={chunkBased ? '相同 chunk 标注' : '历史标注'} values={Object.entries(values)} emptyText="无评分" />)}
+      <MetricGroup title={chunkBased ? 'RAGAS · chunk 证据' : 'RAGAS'} status={ragas.enabled ? `${ragas.evaluated_case_count || 0} 条已评分` : '本次未启用'} values={ragasScores} emptyText={ragas.enabled ? '没有可计算的 RAGAS 分数' : '运行时未启用 RAGAS'} />
+      <MetricGroup title={chunkBased ? 'LLM Judge · chunk 证据' : 'LLM Judge'} status={judgeScores.length ? `${judgeScores.length} 项指标` : '无评分'} values={judgeScores} emptyText="本次没有 Judge 分数" />
     </section>
   );
 }
@@ -501,6 +509,16 @@ function MetricGroup({ title, status, values, emptyText }) {
 
 function metricLabel(name) {
   return ({
+    retrieval_recall_at_k: 'Recall@K',
+    retrieval_recall_at_5: 'Recall@5',
+    retrieval_recall_at_10: 'Recall@10',
+    retrieval_precision_at_k: 'Precision@K',
+    retrieval_hit_at_k: 'Hit@K',
+    retrieval_hit_at_5: 'Hit@5',
+    retrieval_hit_at_10: 'Hit@10',
+    retrieval_mrr_at_10: 'MRR@10',
+    retrieval_ndcg: 'NDCG@K',
+    retrieval_duplicate_rate: 'Chunk 重复率',
     faithfulness: '忠实度',
     answer_relevancy: '答案相关性',
     context_precision: '上下文精确率',
@@ -514,11 +532,22 @@ function metricLabel(name) {
 function EvaluationItem({ item, onRunCase, onAnnotate, busy, running, annotating }) {
   const calls = item.actual_trajectory?.calls || [];
   const annotation = item.annotation_label || '';
+  const retrieval = item.retrieval_evaluation || {};
+  const goldChunks = retrieval.expected_chunk_ids || [];
   return (
     <details className={`evaluation-item ${item.passed ? 'pass' : 'fail'}`}>
       <summary>{item.passed ? <CheckCircle2 size={15} /> : <XCircle size={15} />}<strong>{item.query}</strong><span>{calls.length} 次工具调用</span></summary>
       <div className="evaluation-item-body">
         <p>{item.answer || '无最终回答'}</p>
+        {retrieval.unit === 'chunk' && <div className="evaluation-reference-answer">
+          <span>Chunk 检索明细</span>
+          {goldChunks.length ? <>
+            <p>Recall@5：{retrieval.matched_chunk_ids?.['5']?.length || 0} / {goldChunks.length} = {formatMetric(item.rule_scores?.retrieval_recall_at_5)}；Recall@10：{retrieval.matched_chunk_ids?.['10']?.length || 0} / {goldChunks.length} = {formatMetric(item.rule_scores?.retrieval_recall_at_10)}</p>
+            <p>应命中：<code>{goldChunks.join(', ')}</code></p>
+            <p>前 5 命中：<code>{(retrieval.matched_chunk_ids?.['5'] || []).join(', ') || '无'}</code></p>
+          </> : <p>未标注应命中的 chunk，检索指标无法计算。来源文档 ID 不参与评分。</p>}
+          <p>实际 chunk 排名：<code>{(retrieval.retrieved_chunk_ids || []).map((id, index) => `${index + 1}. ${id || '缺少 chunk ID'}`).join('；') || '无结果'}</code></p>
+        </div>}
         {item.reference_answer && <div className="evaluation-reference-answer"><span>Reference Answer</span><p>{item.reference_answer}</p></div>}
         {!!Object.keys(item.ragas_scores || {}).length && <div className="evaluation-item-metrics">{Object.entries(item.ragas_scores).map(([name, value]) => <span key={name}>{metricLabel(name)} <strong>{formatMetric(value)}</strong></span>)}</div>}
         {!!item.failure_reasons?.length && <div className="failure-list">{item.failure_reasons.join(' · ')}</div>}
@@ -639,7 +668,7 @@ function PromotionCaseDialog({ candidate, datasetId, busy, onClose, onSubmit }) 
       if (!expected.query) throw new Error('问题不能为空');
       if (attributionCategory === 'intent_mismatch' && !expected.expected_intent) throw new Error('意图识别错误必须填写期望意图');
       if (['retrieval_miss', 'knowledge_missing', 'stale_policy'].includes(attributionCategory)) {
-        if (!expected.expected_doc_ids.length && !expected.expected_chunk_ids.length) throw new Error('该归因至少需要一个期望文档 ID 或片段 ID');
+        if (!expected.expected_chunk_ids.length) throw new Error('该归因需要标注应命中的全部 chunk ID；文档 ID 仅用于追溯来源');
         if (!expected.reference_answer && !expected.expected_answer_keywords.length) throw new Error('该归因需要参考答案或期望答案关键词');
       }
       if (attributionCategory === 'hallucination' && !expected.reference_answer) throw new Error('事实幻觉用例必须填写经核实的参考答案');
@@ -675,8 +704,8 @@ function PromotionCaseDialog({ candidate, datasetId, busy, onClose, onSubmit }) 
           <fieldset>
             <legend>检索与答案基准</legend>
             <div className="promotion-form-grid">
-              <label>期望文档 ID<textarea rows="3" value={form.expected_doc_ids} onChange={(event) => update('expected_doc_ids', event.target.value)} placeholder="doc-water-permit-guide" /></label>
-              <label>期望片段 ID<textarea rows="3" value={form.expected_chunk_ids} onChange={(event) => update('expected_chunk_ids', event.target.value)} placeholder="chunk-water-permit-materials" /></label>
+              <label>来源文档 ID（仅追溯）<textarea rows="3" value={form.expected_doc_ids} onChange={(event) => update('expected_doc_ids', event.target.value)} placeholder="doc-water-permit-guide" /></label>
+              <label>应命中的全部 chunk ID<textarea rows="3" value={form.expected_chunk_ids} onChange={(event) => update('expected_chunk_ids', event.target.value)} placeholder="每行一个相关 chunk ID" /></label>
               <label>答案关键词<textarea rows="3" value={form.expected_answer_keywords} onChange={(event) => update('expected_answer_keywords', event.target.value)} placeholder="水资源论证报告&#10;取水许可申请书" /></label>
               <label>参考上下文<textarea rows="3" value={form.reference_contexts} onChange={(event) => update('reference_contexts', event.target.value)} placeholder="每行一段已核实上下文" /></label>
               <label className="is-wide">Reference Answer<textarea rows="4" value={form.reference_answer} onChange={(event) => update('reference_answer', event.target.value)} placeholder="填写经核实的标准答案" maxLength="20000" /></label>

@@ -30,6 +30,7 @@ from enterprise_kb_agent.api.server.knowledge_admin import create_version, ensur
 from enterprise_kb_agent.api.server.runtime import evaluation_queue, require_index_store, settings, workflow
 from enterprise_kb_agent.application.evals.candidates import mine_candidates
 from enterprise_kb_agent.application.evals.comparison import compare_runs
+from enterprise_kb_agent.application.evals.chunks import CHUNK_EVALUATOR_VERSION
 from enterprise_kb_agent.application.prompts import AGENT_PROMPT_VERSION
 from enterprise_kb_agent.application.tools.knowledge import KNOWLEDGE_TOOL_REGISTRY_VERSION
 
@@ -61,6 +62,8 @@ def register_evaluation_routes(app):
         snapshot = runtime_snapshot()
         snapshot["evaluation"] = {
             "fixed_retrieval_metrics": ["Recall@5", "Recall@10", "MRR@10"],
+            "retrieval_unit": "chunk",
+            "retrieval_evaluator_version": CHUNK_EVALUATOR_VERSION,
             "run_retrieval_ablation": request.run_retrieval_ablation,
             "use_ragas": use_ragas,
             "scope": scope,

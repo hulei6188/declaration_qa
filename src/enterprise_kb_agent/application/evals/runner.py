@@ -8,8 +8,9 @@ from time import perf_counter
 from typing import Any
 
 from enterprise_kb_agent.api.schemas import ChatRequest
-from enterprise_kb_agent.application.evaluation import evaluate_with_ragas, ratio, unique_contexts, unique_doc_ids
+from enterprise_kb_agent.application.evaluation import evaluate_with_ragas, ratio, unique_doc_ids
 from enterprise_kb_agent.application.evals.candidates import extract_queries_from_audit_payload
+from enterprise_kb_agent.application.evals.chunks import chunk_contexts, mean_retrieval_score, retrieval_summary
 from enterprise_kb_agent.application.evals.evaluators import (
     evaluate_answer,
     evaluate_outcome,
@@ -287,10 +288,7 @@ class EvaluationRunner:
             },
             dict(case.get("expected_outcome") or {}),
         )
-        contexts = unique_contexts(
-            str(source.get("evidence_text") or source.get("snippet") or "")
-            for source in execution.sources[:top_k]
-        )
+        contexts = chunk_contexts(execution.sources, top_k=top_k, rag_engine=getattr(self.workflow, "rag_engine", None))
         ragas = evaluate_with_ragas(
             self.ragas_evaluator,
             query=execution.query,
@@ -329,7 +327,8 @@ class EvaluationRunner:
             "expected_refused": case.get("expected_refused"),
             "actual_refused": execution.refused,
             "expected_doc_ids": list(case.get("expected_doc_ids") or []),
-            "retrieved_doc_ids": unique_doc_ids(source.get("doc_id") for source in execution.sources)[:top_k],
+            "retrieved_doc_ids": unique_doc_ids(source.get("doc_id") for source in execution.sources[:top_k]),
+            "retrieval_evaluation": retrieval_records[0]["raw_result"],
             "expected_answer_keywords": list(case.get("expected_answer_keywords") or []),
             "reference_answer": str(case.get("reference_answer") or ""),
             "reference_contexts": list(case.get("reference_contexts") or []),
@@ -428,7 +427,9 @@ def summarize_items(
     latencies = sorted(int(item.get("latency_ms") or 0) for item in items)
     metrics = {
         "case_count": len(items),
-        "recall_at_k": ratio(item.get("recall_hit") for item in items),
+        "recall_at_k": mean_retrieval_score(items, "retrieval_recall_at_k"),
+        "hit_at_k": mean_retrieval_score(items, "retrieval_hit_at_k"),
+        "retrieval_evaluation": retrieval_summary(items),
         "refusal_accuracy": ratio(item.get("refusal_match") for item in items),
         "intent_accuracy": ratio(item.get("intent_match") for item in items),
         "answer_keyword_hit_rate": ratio(item.get("keyword_hit") for item in items),

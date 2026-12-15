@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from enterprise_kb_agent.application.evals.trajectory import score_record
+from enterprise_kb_agent.application.evals.chunks import CHUNK_EVALUATOR_VERSION, retrieval_snapshot
 
 
 def evaluate_retrieval(
@@ -18,19 +19,26 @@ def evaluate_retrieval(
     fixed_ks: tuple[int, ...] = (5, 10),
     mrr_k: int = 10,
 ) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]]:
-    selected = sources[:top_k]
-    actual_docs = [str(item.get("doc_id") or "") for item in selected]
-    actual_chunks = [str(item.get("chunk_id") or "") for item in selected]
-    relevant = set(expected_chunk_ids or expected_doc_ids)
-    ranked = actual_chunks if expected_chunk_ids else actual_docs
-    hits = [index for index, value in enumerate(ranked, start=1) if value in relevant]
+    snapshot = retrieval_snapshot(sources, expected_chunk_ids, expected_doc_ids=expected_doc_ids,
+                                  top_k=top_k, fixed_ks=fixed_ks, mrr_k=mrr_k)
+    top_k = snapshot["top_k"]
+    relevant = set(snapshot["expected_chunk_ids"])
+    all_ranked = snapshot["retrieved_chunk_ids"]
+    ranked = all_ranked[:top_k]
+    seen = set()
+    hits = []
+    for index, value in enumerate(ranked, start=1):
+        if value in relevant and value not in seen:
+            hits.append(index)
+        seen.add(value)
     recall = len(set(ranked).intersection(relevant)) / len(relevant) if relevant else None
-    precision = len([value for value in ranked if value in relevant]) / len(ranked) if ranked and relevant else None
+    precision = len(hits) / top_k if relevant else None
     mrr = 1.0 / hits[0] if hits else (0.0 if relevant else None)
     dcg = sum(1.0 / log2(index + 1) for index in hits)
-    ideal = sum(1.0 / log2(index + 1) for index in range(1, min(len(relevant), len(ranked)) + 1))
+    ideal = sum(1.0 / log2(index + 1) for index in range(1, min(len(relevant), top_k) + 1))
     ndcg = dcg / ideal if ideal else None
-    duplicate_rate = (len(ranked) - len(set(ranked))) / max(1, len(ranked))
+    identified = [value for value in ranked if value]
+    duplicate_rate = (len(identified) - len(set(identified))) / max(1, len(ranked))
     scores = {
         "retrieval_hit_at_k": 1.0 if hits else (0.0 if relevant else None),
         "retrieval_recall_at_k": _round(recall),
@@ -39,9 +47,6 @@ def evaluate_retrieval(
         "retrieval_ndcg": _round(ndcg),
         "retrieval_duplicate_rate": _round(duplicate_rate),
     }
-    all_ranked = [str(item.get("chunk_id") or "") for item in sources] if expected_chunk_ids else [
-        str(item.get("doc_id") or "") for item in sources
-    ]
     for fixed_k in sorted({max(1, int(value)) for value in fixed_ks}):
         fixed_ranked = all_ranked[:fixed_k]
         fixed_hits = [index for index, value in enumerate(fixed_ranked, start=1) if value in relevant]
@@ -54,7 +59,11 @@ def evaluate_retrieval(
         1.0 / mrr_hits[0] if mrr_hits else (0.0 if relevant else None)
     )
     failures = ["expected_evidence_not_retrieved"] if relevant and not hits else []
-    records = records_for_scores(scores, "retrieval-v1", failures)
+    if snapshot["document_only_gold"]:
+        failures.append("expected_chunk_ids_missing")
+    records = records_for_scores(scores, CHUNK_EVALUATOR_VERSION, failures)
+    for record in records:
+        record["raw_result"] = snapshot
     return scores, failures, records
 
 

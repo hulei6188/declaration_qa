@@ -74,6 +74,7 @@ def test_ragas_scores_are_averaged_without_changing_existing_metrics():
     items = [
         {
             "recall_hit": True,
+            "rule_scores": {"retrieval_recall_at_k": 0.5, "retrieval_hit_at_k": 1.0},
             "refusal_match": True,
             "intent_match": None,
             "keyword_hit": True,
@@ -82,6 +83,7 @@ def test_ragas_scores_are_averaged_without_changing_existing_metrics():
         },
         {
             "recall_hit": False,
+            "rule_scores": {"retrieval_recall_at_k": 0.0, "retrieval_hit_at_k": 0.0},
             "refusal_match": True,
             "intent_match": None,
             "keyword_hit": False,
@@ -92,7 +94,8 @@ def test_ragas_scores_are_averaged_without_changing_existing_metrics():
 
     metrics = calculate_metrics(items, ragas_requested=True)
 
-    assert metrics["recall_at_k"] == 0.5
+    assert metrics["recall_at_k"] == 0.25
+    assert metrics["hit_at_k"] == 0.5
     assert metrics["refusal_accuracy"] == 1.0
     assert metrics["ragas"]["evaluated_case_count"] == 2
     assert metrics["ragas"]["scores"] == {"faithfulness": 0.9, "answer_relevancy": 0.7}
@@ -124,6 +127,7 @@ def test_ragas_evaluation_run_persists_contexts_scores_and_summary():
             {
                 "query": "外国人收养需要什么材料",
                 "expected_doc_ids": ["doc-adoption"],
+                "expected_chunk_ids": ["chunk-passport", "chunk-notice"],
                 "reference_answer": "应提交护照和来华收养子女通知书。",
                 "reference_contexts": ["完整材料清单"],
             }
@@ -137,6 +141,7 @@ def test_ragas_evaluation_run_persists_contexts_scores_and_summary():
                 sources=[
                     SimpleNamespace(
                         doc_id="doc-adoption",
+                        chunk_id="chunk-passport",
                         evidence_text="申请材料包括护照。",
                         snippet="申请材料",
                     )
@@ -156,7 +161,10 @@ def test_ragas_evaluation_run_persists_contexts_scores_and_summary():
     )
 
     assert result["status"] == "succeeded"
-    assert result["metrics"]["recall_at_k"] == 1.0
+    assert result["metrics"]["recall_at_k"] == 0.5
+    assert result["metrics"]["hit_at_k"] == 1.0
+    assert result["metrics"]["retrieval_precision_at_k"] == 0.25
+    assert result["metrics"]["rules"]["retrieval_mrr_at_10"] == 1.0
     assert result["metrics"]["ragas"]["scores"] == {"faithfulness": 0.9, "context_recall": 0.75}
     assert result["items"][0]["retrieved_contexts"] == ["申请材料包括护照。"]
     assert result["items"][0]["reference_contexts"] == ["完整材料清单"]

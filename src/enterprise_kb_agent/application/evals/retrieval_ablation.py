@@ -129,6 +129,7 @@ def run_retrieval_ablation(
         }
         variant_results[name] = {
             "metrics": fixed_metrics,
+            "retrieval_evaluation": records[0]["raw_result"],
             "retrieved_doc_ids": unique_strings(item.get("doc_id") for item in payloads[:10]),
             "retrieved_chunk_ids": unique_strings(item.get("chunk_id") for item in payloads[:10]),
         }
@@ -140,12 +141,13 @@ def run_retrieval_ablation(
                     **record,
                     "metric_name": f"ablation.{name}.{record['metric_name']}",
                     "evaluator_type": "retrieval_ablation",
-                    "evaluator_version": "frozen-query-ablation-v1",
-                    "raw_result": {"variant": name, "query_count": len(frozen)},
+                    "evaluator_version": "frozen-query-chunk-ablation-v2",
+                    "raw_result": {**record["raw_result"], "variant": name, "query_count": len(frozen)},
                 }
             )
     return {
         "status": "success",
+        "unit": "chunk",
         "query_source": "frozen_agent_queries",
         "queries": frozen,
         "filter": filters,

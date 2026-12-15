@@ -32,7 +32,6 @@ def validate_promoted_case(case: dict[str, Any]) -> None:
         # 兼容历史手工用例：没有归因元数据时沿用原有宽松契约。
         return
 
-    doc_ids = list(case.get("expected_doc_ids") or [])
     chunk_ids = list(case.get("expected_chunk_ids") or [])
     keywords = list(case.get("expected_answer_keywords") or [])
     reference_answer = str(case.get("reference_answer") or "").strip()
@@ -40,8 +39,8 @@ def validate_promoted_case(case: dict[str, Any]) -> None:
     outcome = dict(case.get("expected_outcome") or {})
 
     if category in {"retrieval_miss", "knowledge_missing", "stale_policy"}:
-        if not doc_ids and not chunk_ids:
-            raise ValueError("检索、知识或政策版本类用例必须填写期望文档 ID 或期望片段 ID")
+        if not any(str(value or "").strip() for value in chunk_ids):
+            raise ValueError("检索、知识或政策版本类用例必须填写期望 chunk ID，文档 ID 仅用于追溯来源")
         if not reference_answer and not keywords:
             raise ValueError("检索、知识或政策版本类用例必须填写参考答案或答案关键词")
     elif category == "intent_mismatch" and not str(case.get("expected_intent") or "").strip():

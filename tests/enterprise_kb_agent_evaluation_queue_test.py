@@ -38,6 +38,7 @@ def queue_engine():
                 cursor.execute((ROOT / "sql/postgresql/declaration_qa_postgresql_all.sql").read_text(encoding="utf-8"))
                 # 单独迁移在全量初始化后再次执行应当幂等。
                 cursor.execute((ROOT / "sql/postgresql/020_evaluation_queue.sql").read_text(encoding="utf-8"))
+                cursor.execute((ROOT / "sql/postgresql/021_chunk_evaluation.sql").read_text(encoding="utf-8"))
         yield engine
     finally:
         engine.dispose()
@@ -263,3 +264,26 @@ def test_real_rocketmq_dispatch_renew_and_ack(queues):
         consumer.ack(received)
         assert queue.claim(run_id, 90) is None
         assert store.get_eval_run(run_id)["status"] == "succeeded"
+
+
+def test_chunk_evaluation_snapshot_survives_database_read_and_annotation(queues):
+    from enterprise_kb_agent.application.evals.evaluators import evaluate_retrieval
+    from enterprise_kb_agent.api.schemas import EvaluationRunItemResponse
+
+    store, queue = queues
+    run_id = enqueue(queues)
+    job = queue.claim(run_id, 90)
+    store.execution = (run_id, job["attempt_token"])
+    scores, _, records = evaluate_retrieval(
+        [{"doc_id": "same-doc", "chunk_id": "a"}],
+        expected_doc_ids=["same-doc"], expected_chunk_ids=["a", "b"], top_k=5,
+    )
+    item = store.append_eval_run_item(run_id=run_id, item={
+        "query": "chunk test", "retrieval_evaluation": records[0]["raw_result"], "rule_scores": scores,
+    })
+    assert item["retrieval_evaluation"]["matched_chunk_ids"]["5"] == ["a"]
+    saved = EvaluationRunItemResponse.model_validate(store.get_eval_run(run_id)["items"][0])
+    assert saved.retrieval_evaluation["expected_chunk_ids"] == ["a", "b"]
+    assert saved.rule_scores["retrieval_recall_at_5"] == 0.5
+    annotated = store.annotate_eval_item(item_id=item["item_id"], label="pass", comment="checked")
+    assert annotated["retrieval_evaluation"] == item["retrieval_evaluation"]

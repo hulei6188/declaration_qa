@@ -131,6 +131,7 @@ def build_dataset(curation: dict[str, Any], document_ids: dict[str, str]) -> dic
                 "user_id": int(case["user_id"]),
                 "case_type": "rag",
                 "expected_doc_ids": [document_ids[name] for name in source_files],
+                "expected_chunk_ids": list(case.get("expected_chunk_ids") or []),
                 "expected_answer_keywords": list(case.get("answer_keywords") or []),
                 "tags": [curation["name"], f"type:{case['type']}", f"case:{case['id']}"],
                 "severity": "critical" if case["type"] == "permission" else "medium",
@@ -139,6 +140,7 @@ def build_dataset(curation: dict[str, Any], document_ids: dict[str, str]) -> dic
                     "source_files": source_files,
                     "forbidden_source_files": forbidden_files,
                     "forbidden_doc_ids": [document_ids[name] for name in forbidden_files],
+                    "retrieval_unit": "chunk",
                 },
             }
         )

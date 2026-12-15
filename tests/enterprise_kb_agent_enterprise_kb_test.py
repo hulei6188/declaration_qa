@@ -185,3 +185,12 @@ def test_built_dataset_matches_the_evaluation_schema():
     assert all(not case.expected_doc_ids and case.source_metadata["forbidden_doc_ids"] for case in permission_cases)
     with pytest.raises(KeyError):
         importer.build_dataset(CURATION, {})
+
+
+def test_importer_preserves_explicit_chunk_gold_without_inventing_it_from_documents():
+    document_ids = {entry["file"]: f"doc-{index}" for index, entry in enumerate(MANIFEST["documents"])}
+    original = CURATION["cases"][0]
+    curation = {**CURATION, "cases": [{**original, "expected_chunk_ids": ["chunk-a", "chunk-b"]}, original]}
+    dataset = importer.build_dataset(curation, document_ids)
+    assert dataset["cases"][0]["expected_chunk_ids"] == ["chunk-a", "chunk-b"]
+    assert dataset["cases"][1]["expected_chunk_ids"] == []

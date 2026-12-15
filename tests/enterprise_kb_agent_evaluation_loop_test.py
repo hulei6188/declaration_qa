@@ -282,6 +282,7 @@ def test_case_passes_when_lower_is_better_rule_metrics_are_zero():
         "expected_intent": "knowledge",
         "expected_refused": False,
         "expected_doc_ids": ["doc-1"],
+        "expected_chunk_ids": ["chunk-1"],
         "expected_answer_keywords": [],
     }
     execution = CaseExecution(

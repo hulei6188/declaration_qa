@@ -9,6 +9,7 @@ from enterprise_kb_agent.application.evals.candidates import (
     sample_production_traces,
 )
 from enterprise_kb_agent.application.evals.judge import IndependentJudge
+from enterprise_kb_agent.application.evals.chunks import chunk_contexts
 from enterprise_kb_agent.application.evals.pii import sanitize_text
 from enterprise_kb_agent.application.factory import create_workflow
 from enterprise_kb_agent.core.config import GovServiceAgentSettings, get_settings
@@ -58,7 +59,7 @@ def run_online_evaluation_cycle(
                 judged = judge.evaluate(
                     query=sanitize_text(str(sample.get("query") or ""), salt=settings.evaluation_pii_salt),
                     answer=sanitize_text(str(sample.get("answer") or ""), salt=settings.evaluation_pii_salt),
-                    contexts=source_contexts(sample.get("sources") or []),
+                    contexts=source_contexts(sample.get("sources") or [], rag_engine=getattr(workflow, "rag_engine", None)),
                     reference_answer="",
                 )
                 scores = dict(judged.get("scores") or {})
@@ -130,12 +131,5 @@ def build_online_judge(settings: GovServiceAgentSettings) -> IndependentJudge:
     )
 
 
-def source_contexts(sources: list[dict[str, Any]], *, limit: int = 12) -> list[str]:
-    output = []
-    seen = set()
-    for source in sources[:limit]:
-        text = str(source.get("evidence_text") or source.get("snippet") or source.get("content") or "").strip()
-        if text and text not in seen:
-            seen.add(text)
-            output.append(text[:8000])
-    return output
+def source_contexts(sources: list[dict[str, Any]], *, limit: int = 12, rag_engine=None) -> list[str]:
+    return [content[:8000] for content in chunk_contexts(sources, top_k=limit, rag_engine=rag_engine)]

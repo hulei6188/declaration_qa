@@ -74,6 +74,8 @@ Get-Content .\sql\postgresql\019_confluence_webhook.sql -Raw |
   docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U agentbase -d agentbase
 Get-Content .\sql\postgresql\020_evaluation_queue.sql -Raw |
   docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U agentbase -d agentbase
+Get-Content .\sql\postgresql\021_chunk_evaluation.sql -Raw |
+  docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U agentbase -d agentbase
 ```
 
 首次运行时初始化主库和评测库，合并 SQL 已包含上述迁移。
@@ -425,6 +427,18 @@ try {
 `retrieval_recall_at_10` 和 `retrieval_mrr_at_10`。启动运行时传入
 `"run_retrieval_ablation": true`，会冻结Agent实际生成的检索Query，额外输出
 `bm25`、`vector`、`rrf`、`rrf_rerank` 四组消融结果。
+
+所有检索评测统一以 **chunk** 为单位，包括完整数据集、单条运行、旧版离线入口、发布门禁和四组消融评测。每道题用 `expected_chunk_ids` 标注应命中的全部相关 chunk；`expected_doc_ids` 仅保留文档来源信息。不能把相关文档里的所有 chunk 自动当作该问题的金标。
+
+- `Recall@K = |前 K 个结果的 chunk_id 集合 ∩ 全部期望 chunk_id 集合| / |全部期望 chunk_id 集合|`。例如应命中 A、B、C，前 5 个结果命中 A、C，则 Recall@5 为 `2/3`。
+- Precision@K 的分母为 K；Hit@K 表示是否命中过至少一个金标 chunk；MRR 使用第一个正确 chunk 的排名；NDCG 使用去重后的正确 chunk 排名。重复率也按 chunk ID 计算，同文档的不同 chunk 不是重复。
+- 先取前 K 个结果再统计命中；重复 chunk 不增加命中数，也不会用第 K 名之后的结果补位。金标去重后全部保留，超过 K 个也不会截断分母。父块上下文扩展不让同文档的其他 chunk 自动获得命中。
+- 汇总指标为有 chunk 标注用例的宏平均，`recall_at_k` 是分数平均，`hit_at_k` 单独表示命中率。缺少 chunk 金标的指标为 `null`，不混入平均；只标文档的旧用例还需补充 chunk 金标，不能通过检索发布门禁。门禁检查 chunk Recall@K，默认阈值为 0.95。
+- RAGAS、离线 Judge 和线上 Judge 的检索证据也按 chunk ID 去重，使用命中 chunk 的正文，不使用扩展父块的整段正文替代。答案相关性、忠实度等仍评估回答质量，检索指标与这些语义评分分别记录。
+
+每条运行明细的 `retrieval_evaluation` 保存计算版本、K、期望 chunk、实际 chunk 排名及各 K 的命中列表，页面可查看分子和分母。主库需要应用 `021_chunk_evaluation.sql`。历史结果保持原值；新旧计算版本的检索指标不会直接进行基线差值比较，补齐金标后需重新运行。新版本计算标识为 `chunk-retrieval-v2`。
+
+企业语料导入脚本会保留 curation 中显式填写的 `expected_chunk_ids`。旧 curation 若只有 `source_files`，生成的数据集仍需人工补齐 chunk 金标；已有按 chunk 标注的 `database-retrieval-golden-v1.json` 可继续使用。
 
 线上Trace采样必须使用独立调度进程，避免多个API Worker重复启动定时任务：
 

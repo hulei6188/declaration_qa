@@ -9,7 +9,7 @@ DEFAULT_THRESHOLDS = {
     "task_success_rate": 0.95,
     "tool_dependency_pass": 0.98,
     "argument_provenance_pass": 0.98,
-    "retrieval_hit_at_k": 0.95,
+    "retrieval_recall_at_k": 0.95,
     "faithfulness": 0.95,
     "refusal_accuracy": 0.98,
     "max_relative_regression": 0.02,
@@ -38,13 +38,15 @@ def evaluate_gate(
         "task_success_rate",
         "tool_dependency_pass",
         "argument_provenance_pass",
-        "retrieval_hit_at_k",
+        "retrieval_recall_at_k",
         "faithfulness",
         "refusal_accuracy",
     ):
         value = metric_value(metrics, name)
         if value is not None and value < effective[name]:
             soft.append(f"{name}:{value:.4f}<{effective[name]:.4f}")
+    if (metrics.get("retrieval_evaluation") or {}).get("document_only_case_count", 0):
+        soft.append("expected_chunk_ids_missing")
     for item in (comparison or {}).get("regressions") or []:
         name = str(item.get("metric") or "")
         before = float(item.get("baseline") or 0)

@@ -2,6 +2,14 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_chunk_evaluation_migration_preserves_historical_results():
+    migration = (ROOT / "sql/postgresql/021_chunk_evaluation.sql").read_text(encoding="utf-8")
+    fresh = (ROOT / "sql/postgresql/declaration_qa_postgresql_all.sql").read_text(encoding="utf-8")
+    assert "ADD COLUMN IF NOT EXISTS retrieval_evaluation JSONB" in migration
+    assert migration.strip() in fresh
+    assert "UPDATE " not in migration
 REQUIRED_COLUMNS = {
     "reference_answer",
     "reference_contexts",

@@ -20,6 +20,7 @@ def expand_parent_context(sources: list[RetrievedSource], chunks: dict[str, Know
                 metadata={
                     **chunk.metadata,
                     "retrieved_child_chunk_id": chunk.id,
+                    "retrieved_chunk_text": chunk.content,
                     "expanded_parent_chunk_id": parent.id,
                 },
             )

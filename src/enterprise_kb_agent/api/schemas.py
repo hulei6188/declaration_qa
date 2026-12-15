@@ -317,7 +317,7 @@ class EvaluationCaseRequest(BaseModel):
     apply_context: dict[str, Any] | None = None
     expected_intent: str = Field(default="", max_length=40)
     expected_refused: bool | None = None
-    expected_doc_ids: list[str] = Field(default_factory=list)
+    expected_doc_ids: list[str] = Field(default_factory=list, description="来源文档 ID，仅用于追溯，不参与检索评分")
     expected_answer_keywords: list[str] = Field(default_factory=list)
     reference_answer: str = Field(default="", max_length=20_000)
     reference_contexts: list[str] = Field(default_factory=list)
@@ -325,7 +325,7 @@ class EvaluationCaseRequest(BaseModel):
     case_type: str = Field(default="rag", pattern="^(rag|agent|multi_turn|safety)$")
     turns: list[dict[str, Any]] = Field(default_factory=list)
     fixture_key: str = Field(default="", max_length=120)
-    expected_chunk_ids: list[str] = Field(default_factory=list)
+    expected_chunk_ids: list[str] = Field(default_factory=list, description="问题应命中的全部 chunk ID；按不同 ID 计算检索金标")
     agent_retrieval_queries: list[dict[str, Any]] = Field(default_factory=list)
     source_trace_id: str = Field(default="", max_length=120)
     source_metadata: dict[str, Any] = Field(default_factory=dict)
@@ -422,6 +422,7 @@ class EvaluationRunItemResponse(BaseModel):
     actual_refused: bool = False
     expected_doc_ids: list[str] = Field(default_factory=list)
     retrieved_doc_ids: list[str] = Field(default_factory=list)
+    retrieval_evaluation: dict[str, Any] = Field(default_factory=dict)
     expected_answer_keywords: list[str] = Field(default_factory=list)
     reference_answer: str = ""
     reference_contexts: list[str] = Field(default_factory=list)
@@ -532,6 +533,8 @@ class EvaluationComparisonResponse(BaseModel):
     metric_deltas: dict[str, Any] = Field(default_factory=dict)
     regressions: list[dict[str, Any]] = Field(default_factory=list)
     improvements: list[dict[str, Any]] = Field(default_factory=list)
+    excluded_metrics: list[str] = Field(default_factory=list)
+    retrieval_comparable: bool = True
 
 
 class EvaluationGateResponse(BaseModel):

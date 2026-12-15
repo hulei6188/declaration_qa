@@ -142,6 +142,7 @@ def normalize_eval_run_item(row) -> dict[str, Any]:
         "actual_refused": bool(row["actual_refused"]),
         "expected_doc_ids": list(row["expected_doc_ids"] or []),
         "retrieved_doc_ids": list(row["retrieved_doc_ids"] or []),
+        "retrieval_evaluation": dict(row.get("retrieval_evaluation") or {}),
         "expected_answer_keywords": list(row["expected_answer_keywords"] or []),
         "reference_answer": str(row.get("reference_answer") or ""),
         "reference_contexts": list(row.get("reference_contexts") or []),

@@ -6,6 +6,8 @@ from typing import Any
 
 from enterprise_kb_agent.api.schemas import ChatRequest
 from enterprise_kb_agent.application.workflow import GovServiceAgentWorkflow
+from enterprise_kb_agent.application.evals.chunks import chunk_contexts, mean_retrieval_score, retrieval_summary, source_payloads
+from enterprise_kb_agent.application.evals.evaluators import evaluate_retrieval
 
 
 def run_evaluation(
@@ -26,11 +28,8 @@ def run_evaluation(
     try:
         for case in cases:
             response = workflow.invoke(chat_request_from_case(case))
-            retrieved_doc_ids = unique_doc_ids(source.doc_id for source in response.sources)[:top_k]
-            retrieved_contexts = unique_contexts(
-                (source.evidence_text or source.snippet)
-                for source in response.sources[:top_k]
-            )
+            retrieved_doc_ids = unique_doc_ids(source.doc_id for source in response.sources[:top_k])
+            retrieved_contexts = chunk_contexts(response.sources, top_k=top_k, rag_engine=getattr(workflow, "rag_engine", None))
             ragas_result = evaluate_with_ragas(
                 ragas_evaluator,
                 query=str(case.get("query") or ""),
@@ -42,7 +41,7 @@ def run_evaluation(
                 requested=ragas_requested,
                 unavailable_reason=ragas_unavailable_reason,
             )
-            item = build_run_item(case, response, retrieved_doc_ids, retrieved_contexts, ragas_result)
+            item = build_run_item(case, response, retrieved_doc_ids, retrieved_contexts, ragas_result, top_k=top_k)
             metric_inputs.append(item)
             store.append_eval_run_item(run_id=run["run_id"], item=item)
         metrics = calculate_metrics(metric_inputs, ragas_requested=ragas_requested, unavailable_reason=ragas_unavailable_reason)
@@ -71,12 +70,18 @@ def build_run_item(
     retrieved_doc_ids: list[str],
     retrieved_contexts: list[str],
     ragas_result: dict[str, Any],
+    *,
+    top_k: int = 4,
 ) -> dict[str, Any]:
     """构造单条评测运行明细。"""
     expected_doc_ids = [str(item) for item in case.get("expected_doc_ids") or []]
     expected_keywords = [str(item) for item in case.get("expected_answer_keywords") or []]
     expected_intent = str(case.get("expected_intent") or "")
     expected_refused = case.get("expected_refused")
+    scores, failures, records = evaluate_retrieval(
+        source_payloads(response.sources), expected_doc_ids=expected_doc_ids,
+        expected_chunk_ids=list(case.get("expected_chunk_ids") or []), top_k=top_k,
+    )
     return {
         "case_id": str(case.get("case_id") or ""),
         "query": str(case.get("query") or ""),
@@ -86,13 +91,16 @@ def build_run_item(
         "actual_refused": response.refused,
         "expected_doc_ids": expected_doc_ids,
         "retrieved_doc_ids": retrieved_doc_ids,
+        "retrieval_evaluation": records[0]["raw_result"],
+        "rule_scores": scores,
+        "failure_reasons": failures,
         "expected_answer_keywords": expected_keywords,
         "reference_answer": str(case.get("reference_answer") or ""),
         "reference_contexts": list(case.get("reference_contexts") or []),
         "retrieved_contexts": retrieved_contexts,
         "answer": response.answer,
         "audit_id": response.audit_id,
-        "recall_hit": bool(set(expected_doc_ids).intersection(retrieved_doc_ids)) if expected_doc_ids else None,
+        "recall_hit": bool(scores["retrieval_hit_at_k"]) if scores["retrieval_hit_at_k"] is not None else None,
         "refusal_match": (bool(expected_refused) == bool(response.refused)) if expected_refused is not None else None,
         "intent_match": (expected_intent == response.intent) if expected_intent else None,
         "keyword_hit": all(keyword in response.answer for keyword in expected_keywords) if expected_keywords else None,
@@ -110,11 +118,19 @@ def calculate_metrics(
     """根据评测明细计算整体指标。"""
     metrics = {
         "case_count": len(items),
-        "recall_at_k": ratio(item.get("recall_hit") for item in items),
+        "recall_at_k": mean_retrieval_score(items, "retrieval_recall_at_k"),
+        "hit_at_k": mean_retrieval_score(items, "retrieval_hit_at_k"),
+        "recall_at_5": mean_retrieval_score(items, "retrieval_recall_at_5"),
+        "recall_at_10": mean_retrieval_score(items, "retrieval_recall_at_10"),
+        "mrr_at_10": mean_retrieval_score(items, "retrieval_mrr_at_10"),
+        "retrieval_evaluation": retrieval_summary(items),
         "refusal_accuracy": ratio(item.get("refusal_match") for item in items),
         "intent_accuracy": ratio(item.get("intent_match") for item in items),
         "answer_keyword_hit_rate": ratio(item.get("keyword_hit") for item in items),
     }
+    names = {name for item in items for name in item.get("rule_scores") or {} if name.startswith("retrieval_")}
+    metrics["rules"] = {name: mean_retrieval_score(items, name) for name in sorted(names)}
+    metrics.update(metrics["rules"])
     metrics["ragas"] = summarize_ragas(
         items,
         requested=ragas_requested,

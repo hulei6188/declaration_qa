@@ -11,7 +11,17 @@ def compare_runs(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[st
     deltas = {}
     regressions = []
     improvements = []
+    excluded = []
+    baseline_version = ((baseline.get("metrics") or {}).get("retrieval_evaluation") or {}).get("evaluator_version")
+    candidate_version = ((candidate.get("metrics") or {}).get("retrieval_evaluation") or {}).get("evaluator_version")
     for name in sorted(set(baseline_metrics).intersection(candidate_metrics)):
+        if name.startswith("retrieval_evaluation."):
+            continue
+        if baseline_version != candidate_version and (
+            name.startswith(("retrieval_", "rules.retrieval_", "recall_at_", "hit_at_", "mrr_at_"))
+        ):
+            excluded.append(name)
+            continue
         before = baseline_metrics[name]
         after = candidate_metrics[name]
         delta = round(after - before, 6)
@@ -30,6 +40,8 @@ def compare_runs(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[st
         "metric_deltas": deltas,
         "regressions": regressions,
         "improvements": improvements,
+        "excluded_metrics": excluded,
+        "retrieval_comparable": baseline_version == candidate_version,
     }
 
 

@@ -35,6 +35,7 @@ CASE_JSON_FIELDS = (
 )
 
 RUN_ITEM_JSON_FIELDS = (
+    "retrieval_evaluation",
     "expected_doc_ids",
     "retrieved_doc_ids",
     "expected_answer_keywords",
@@ -298,6 +299,7 @@ class EvaluationRepository(EngineBackedRepository):
             INSERT INTO declaration_qa.eval_run_items (
                 item_uid, run_id, case_id, query, expected_intent, actual_intent,
                 expected_refused, actual_refused, expected_doc_ids, retrieved_doc_ids,
+                retrieval_evaluation,
                 expected_answer_keywords, reference_answer, reference_contexts,
                 retrieved_contexts, answer, audit_uid, recall_hit, refusal_match,
                 intent_match, keyword_hit, ragas_scores, ragas_status, agent_run_uid,
@@ -307,6 +309,7 @@ class EvaluationRepository(EngineBackedRepository):
             )
             SELECT :item_uid, r.id, c.id, :query, :expected_intent, :actual_intent,
                    :expected_refused, :actual_refused, :expected_doc_ids, :retrieved_doc_ids,
+                   :retrieval_evaluation,
                    :expected_answer_keywords, :reference_answer, :reference_contexts,
                    :retrieved_contexts, :answer, :audit_uid, :recall_hit, :refusal_match,
                    :intent_match, :keyword_hit, :ragas_scores, :ragas_status, :agent_run_uid,
@@ -319,6 +322,7 @@ class EvaluationRepository(EngineBackedRepository):
             RETURNING item_uid AS item_id, :case_uid AS case_id, query, expected_intent,
                       actual_intent, expected_refused, actual_refused, expected_doc_ids,
                       retrieved_doc_ids, expected_answer_keywords, reference_answer,
+                      retrieval_evaluation,
                       reference_contexts, retrieved_contexts, answer, audit_uid,
                       recall_hit, refusal_match, intent_match, keyword_hit, ragas_scores,
                       ragas_status, agent_run_uid, actual_trajectory,
@@ -343,6 +347,7 @@ class EvaluationRepository(EngineBackedRepository):
                 "actual_refused": bool(item.get("actual_refused")),
                 "expected_doc_ids": list(item.get("expected_doc_ids") or []),
                 "retrieved_doc_ids": list(item.get("retrieved_doc_ids") or []),
+                "retrieval_evaluation": dict(item.get("retrieval_evaluation") or {}),
                 "expected_answer_keywords": list(item.get("expected_answer_keywords") or []),
                 "reference_answer": str(item.get("reference_answer") or ""),
                 "reference_contexts": list(item.get("reference_contexts") or []),
@@ -462,7 +467,7 @@ class EvaluationRepository(EngineBackedRepository):
                     SELECT i.item_uid AS item_id, COALESCE(c.case_uid, '') AS case_id,
                            i.query, i.expected_intent, i.actual_intent,
                            i.expected_refused, i.actual_refused, i.expected_doc_ids,
-                           i.retrieved_doc_ids, i.expected_answer_keywords,
+                           i.retrieved_doc_ids, i.expected_answer_keywords, i.retrieval_evaluation,
                            i.reference_answer, i.reference_contexts, i.retrieved_contexts,
                            i.answer, i.audit_uid, i.recall_hit, i.refusal_match,
                            i.intent_match, i.keyword_hit, i.ragas_scores, i.ragas_status,
@@ -837,7 +842,7 @@ class EvaluationRepository(EngineBackedRepository):
                     SELECT i.item_uid AS item_id, COALESCE(c.case_uid, '') AS case_id,
                            i.query, i.expected_intent, i.actual_intent,
                            i.expected_refused, i.actual_refused, i.expected_doc_ids,
-                           i.retrieved_doc_ids, i.expected_answer_keywords,
+                           i.retrieved_doc_ids, i.expected_answer_keywords, i.retrieval_evaluation,
                            i.reference_answer, i.reference_contexts, i.retrieved_contexts,
                            i.answer, i.audit_uid, i.recall_hit, i.refusal_match,
                            i.intent_match, i.keyword_hit, i.ragas_scores, i.ragas_status,
