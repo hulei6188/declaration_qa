@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any
 from uuid import uuid4
 
@@ -9,6 +10,8 @@ from sqlalchemy import JSON, bindparam, text
 
 from enterprise_kb_agent.application.evals.candidates import validate_promoted_case
 from enterprise_kb_agent.storage.repository.base import EngineBackedRepository
+from enterprise_kb_agent.storage.repository.jobs import insert_index_job
+from enterprise_kb_agent.storage.repository.evaluation_queue import insert_evaluation_job, lock_evaluation_attempt
 from enterprise_kb_agent.storage.repository.normalizers import (
     normalize_eval_candidate,
     normalize_eval_case,
@@ -50,6 +53,15 @@ RUN_ITEM_JSON_FIELDS = (
 
 class EvaluationRepository(EngineBackedRepository):
     """生产级评测数据集、运行、评分和标注仓储。"""
+
+    execution: tuple[str, str] | None = None
+
+    @contextmanager
+    def attempt_write(self):
+        with self.engine.begin() as connection:
+            if self.execution is not None:
+                lock_evaluation_attempt(connection, *self.execution)
+            yield connection
 
     def create_eval_dataset(
         self,
@@ -229,6 +241,8 @@ class EvaluationRepository(EngineBackedRepository):
         runtime_snapshot: dict[str, Any] | None = None,
         git_commit: str = "",
         status: str = "running",
+        queue_payload: dict[str, Any] | None = None,
+        queue_settings=None,
     ) -> dict[str, Any]:
         run_uid = f"eval-run-{uuid4().hex}"
         stmt = text(
@@ -264,12 +278,14 @@ class EvaluationRepository(EngineBackedRepository):
                     "git_commit": git_commit,
                 },
             ).mappings().first()
+            if row and queue_payload is not None:
+                insert_evaluation_job(connection, run_uid, queue_payload, queue_settings)
         if not row:
             raise ValueError("Evaluation dataset not found")
         return normalize_eval_run(row, items=[])
 
     def mark_eval_run_running(self, run_id: str) -> None:
-        with self.engine.begin() as connection:
+        with self.attempt_write() as connection:
             connection.execute(
                 text("UPDATE declaration_qa.eval_runs SET status = 'running' WHERE run_uid = :run_uid AND status = 'queued'"),
                 {"run_uid": run_id},
@@ -354,7 +370,7 @@ class EvaluationRepository(EngineBackedRepository):
                 "estimated_cost": item.get("estimated_cost"),
             }
         )
-        with self.engine.begin() as connection:
+        with self.attempt_write() as connection:
             row = connection.execute(stmt, params).mappings().first()
         if not row:
             raise ValueError("Evaluation run not found")
@@ -372,7 +388,7 @@ class EvaluationRepository(EngineBackedRepository):
             FROM declaration_qa.eval_run_items i WHERE i.item_uid = :item_uid
             """
         ).bindparams(bindparam("raw_result", type_=JSON))
-        with self.engine.begin() as connection:
+        with self.attempt_write() as connection:
             for score in scores:
                 connection.execute(
                     stmt,
@@ -406,7 +422,7 @@ class EvaluationRepository(EngineBackedRepository):
             WHERE run_uid = :run_uid
             """
         ).bindparams(bindparam("metrics", type_=JSON), bindparam("gate_result", type_=JSON))
-        with self.engine.begin() as connection:
+        with self.attempt_write() as connection:
             result = connection.execute(
                 stmt,
                 {
@@ -740,25 +756,31 @@ class EvaluationRepository(EngineBackedRepository):
             raise ValueError("Knowledge draft not found or already reviewed")
         return normalize_eval_candidate(row)
 
-    def publish_knowledge_draft(self, *, candidate_id: str, document_id: str) -> dict[str, Any]:
-        release_gate = self.get_candidate_release_gate(candidate_id)
-        if not release_gate["passed"]:
-            raise ValueError(f"Knowledge draft release gate failed: {release_gate['reason']}")
+    def enqueue_knowledge_draft(self, *, candidate_id: str, expected_draft: dict, payload: dict) -> dict[str, Any]:
+        """将已通过门禁的草稿与索引任务一并提交，防止重复请求生成多篇文档。"""
+        job_id = uuid4().hex
         with self.engine.begin() as connection:
             row = connection.execute(
                 text("""
                     UPDATE declaration_qa.eval_candidates
                     SET knowledge_draft = knowledge_draft || jsonb_build_object(
-                        'status', 'published', 'knowledge_document_id', CAST(:document_id AS TEXT),
-                        'published_at', CURRENT_TIMESTAMP
+                        'status', 'indexing', 'knowledge_document_id', CAST(:doc AS TEXT),
+                        'job_id', CAST(:job AS TEXT)
                     ), updated_at = CURRENT_TIMESTAMP
-                    WHERE candidate_uid = :uid AND knowledge_draft->>'status' = 'approved'
+                    WHERE candidate_uid = :uid AND status = 'promoted'
+                      AND knowledge_draft->>'status' = 'approved' AND knowledge_draft = CAST(:expected AS jsonb)
                     RETURNING candidate_uid AS candidate_id, *
-                """),
-                {"uid": candidate_id, "document_id": document_id},
+                """).bindparams(bindparam("expected", type_=JSON)),
+                {"uid": candidate_id, "expected": expected_draft, "doc": payload["document_id"], "job": job_id},
             ).mappings().first()
-        if not row:
-            raise ValueError("Knowledge draft must be approved before publishing")
+            if not row:
+                raise ValueError("草稿已变更或已提交，请刷新后再操作")
+            job = insert_index_job(
+                connection, job_uid=job_id, job_type="document_index",
+                payload={**payload, "evaluation_candidate_id": candidate_id},
+            )
+            if job is None:
+                raise RuntimeError("索引任务 ID 冲突")
         return normalize_eval_candidate(row)
 
     def promote_eval_candidate(self, *, candidate_id: str, dataset_id: str, case: dict[str, Any]) -> dict[str, Any]:

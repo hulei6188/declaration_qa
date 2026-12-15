@@ -19,7 +19,7 @@ FastAPI + LangGraph Agent
       |-- Knowledge sync  --> PostgreSQL outbox --> RocketMQ --> Index worker
       |-- Memory          --> PostgreSQL Checkpointer / Store
       |-- Observability   --> Langfuse
-      `-- Evaluation      --> Eval PostgreSQL + RQ Worker
+      `-- Evaluation      --> PostgreSQL outbox --> RocketMQ --> Evaluation worker
 ```
 
 ## 技术栈
@@ -30,7 +30,7 @@ FastAPI + LangGraph Agent
 | API 与 Agent | FastAPI、Pydantic、LangGraph、LangChain |
 | 模型 | DeepSeek、Qwen3-VL、DashScope Embedding / Rerank |
 | 检索 | Milvus、Elasticsearch、RRF、父子上下文扩展 |
-| 数据与任务 | PostgreSQL、Redis、RocketMQ（索引）、RQ（评测）、SQLAlchemy |
+| 数据与任务 | PostgreSQL、Redis、RocketMQ（索引和评测独立队列）、SQLAlchemy |
 | 文档处理 | MinerU、Chonkie、PyMuPDF、Pypdf、python-calamine |
 | 可观测与评测 | Langfuse、Ragas、规则评分、独立模型裁判 |
 | 测试 | Pytest、Playwright |
@@ -63,14 +63,16 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 docker compose up -d postgres postgres-eval redis milvus elasticsearch mq-proxy mq-init
 ```
 
-本地 Compose 的 `mq-init` 等待 Broker 注册后创建 `knowledge-sync` Topic 和 `knowledge-indexer` 消费组。代理向宿主机上的 Worker 通告 `127.0.0.1:32681`。跨主机部署时，同时调整代理通告地址、端口映射与客户端地址，确保 Worker 能直接连接返回的地址。
+本地 Compose 的 `mq-init` 等待 Broker 注册后创建索引的 `knowledge-sync` Topic / `knowledge-indexer` 消费组，以及评测的 `evaluation-runs` Topic / `evaluation-worker` 消费组。修改 Topic 或组名时须在 Broker 同步创建相应资源。代理向宿主机上的 Worker 通告 `127.0.0.1:32681`。跨主机部署时，同时调整代理通告地址、端口映射与客户端地址，确保 Worker 能直接连接返回的地址。
 
-已有主库按顺序执行尚未应用的迁移。只在启用 Confluence 原生 Webhook 时需要 `019`。切换前先处理完旧 RQ 索引队列中的任务，历史任务不会自动重放。
+已有主库按顺序执行尚未应用的迁移。只在启用 Confluence 原生 Webhook 时需要 `019`。切换前先处理完旧 RQ 索引队列中的任务，历史任务不会自动重放。此前手动入库的文档使用不同的 ID。切换来源前先核对历史文档，避免相同内容以两个 ID 同时提供检索。
 
 ```powershell
 Get-Content .\sql\postgresql\018_knowledge_sync.sql -Raw |
   docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U agentbase -d agentbase
 Get-Content .\sql\postgresql\019_confluence_webhook.sql -Raw |
+  docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U agentbase -d agentbase
+Get-Content .\sql\postgresql\020_evaluation_queue.sql -Raw |
   docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U agentbase -d agentbase
 ```
 
@@ -111,7 +113,7 @@ Get-Content .\sql\postgresql\declaration_qa_postgresql_all.sql -Raw |
 
 ## 关键配置
 
-开发环境可以使用内存检索。文档索引统一使用 PostgreSQL 和 RocketMQ 5，评测队列独立配置。生产环境示例如下。
+文档索引和异步评测统一使用 PostgreSQL 和 RocketMQ 5，各自使用独立 Topic、消费组和 Worker。示例配置让 API 和索引 Worker 共用 Milvus 和 Elasticsearch。开发环境如改用内存检索，API 可从 PostgreSQL 刷新已发布分块，但无法共享其他进程的内存向量。生产环境示例如下。
 
 ```env
 GOV_SERVICE_AGENT_ENV=production
@@ -127,7 +129,9 @@ GOV_SERVICE_AGENT_SYNC_POLL_SECONDS=300
 
 GOV_SERVICE_AGENT_EVALUATION_ENABLED=true
 GOV_SERVICE_AGENT_EVAL_DATABASE_URL=postgresql+psycopg://eval_user:password@eval-db/enterprise_kb_agent_eval
-GOV_SERVICE_AGENT_EVAL_QUEUE_BACKEND=rq
+GOV_SERVICE_AGENT_EVAL_QUEUE_BACKEND=rocketmq
+GOV_SERVICE_AGENT_EVAL_ROCKETMQ_TOPIC=evaluation-runs
+GOV_SERVICE_AGENT_EVAL_ROCKETMQ_GROUP=evaluation-worker
 GOV_SERVICE_AGENT_EVAL_PII_SALT=replace-with-a-long-random-secret
 GOV_SERVICE_AGENT_EVAL_JUDGE_ENABLED=true
 # 留空时复用 Agent 模型；本地当前可显式配置为 gpt-5.6-sol
@@ -313,9 +317,9 @@ GOV_SERVICE_AGENT_CONFLUENCE_CONNECT_CLIENT_KEY=
 
 #### 异步任务和失败恢复
 
-- 发布、下线、灰度、回滚、删除、全量重建和评测知识草稿入库使用同一索引队列。RocketMQ 消息仅包含任务 ID。任务正文保存在 PostgreSQL，索引按文档串行处理。请以任务完成结果为准。
-- 入库复用原始内容、业务元数据、处理配置和完整性记录。内容与处理条件未变化时跳过解析和向量计算。ACL 或正文变化会重建该篇文档的索引。
-- 投递失败后 10 秒再发，已投递但未完成的记录租约为 5 分钟。索引失败默认间隔 10、30、90 秒重试，耗尽后写入 `failed` 和 `payload.retry.dead_letter=true`。异常退出时未确认的消息可重新消费。
+- 发布、下线、灰度、回滚、删除、全量重建和评测知识草稿入库使用同一索引队列。RocketMQ 消息仅包含任务 ID。任务正文保存在 PostgreSQL。索引按文档版本组串行处理，全量重建与增量写入互斥。管理写请求返回 `202` 和任务 ID，删除结果与重建数量在任务完成后查询。评测草稿提交后进入 `indexing`，其 `knowledge_draft.job_id` 对应索引任务，索引成功后才标记 `published`。
+- 入库复用原始内容、业务元数据、处理配置和完整性记录。内容与处理条件未变化时跳过解析和向量计算。ACL 或正文变化会重建该篇文档的索引。在原地更新期间，暂存或失败的文档暂时不可检索，重试仍沿用原发布状态。PostgreSQL 在文档事务提交时递增 `knowledge_sync_state.revision`，问答进程按该修订隔离缓存。使用 Milvus 和 Elasticsearch 组合时按需读取分块，无须在每次更新后加载全库。
+- 投递失败后 10 秒再发，已投递但未完成的记录租约为 5 分钟。索引失败默认间隔 10、30、90 秒重试，耗尽后写入 `failed` 和 `payload.retry.dead_letter=true`，由应用记录待人工处理的任务，不另外发送至 RocketMQ 死信 Topic。异常退出时未确认的消息可重新消费。
 - `GET /api/declaration-qa/index-jobs/{job_id}` 查看阶段与结果，`POST /api/declaration-qa/index-jobs/{job_id}/retry` 重新激活已失败的任务。源同步任务的查询和重试要求内部服务身份。排查积压可查看 `knowledge_sync_events.ready_at`、`lease_until`、`dispatch_attempts` 和 `dispatch_error`。
 - `POST /api/declaration-qa/knowledge/reindex` 用于主动重建全部已发布知识的检索索引。索引重建、变更同步与任务结果可以分别追踪。
 
@@ -334,7 +338,7 @@ GOV_SERVICE_AGENT_CONFLUENCE_CONNECT_CLIENT_KEY=
 }
 ```
 
-`acl_tokens` 支持 `all`（全员）、`dept:<部门路径>`、`group:<用户组>` 和 `user:<user_id>`，未声明时默认全员可见。
+`acl_tokens` 支持 `all`（全员）、`dept:<部门路径>`、`group:<用户组>` 和 `user:<user_id>`。外部同步要求显式传入非空列表，缺失时拒收。仅未声明权限的历史文档沿用全员可见的默认值。
 部门按路径逐级展开：授权给 `dept:tech` 的文档对 `tech/infra/sre` 的成员可见，反之不成立。
 
 在 `.env` 中开启文档权限并配置人员目录。
@@ -358,7 +362,7 @@ GOV_SERVICE_AGENT_ACL_DIRECTORY_FILE=materials/curated/enterprise_kb/internet-co
 附带人员目录 `directory.json`。`materials/evaluation/enterprise-kb-v1-curation.json` 是对应的 59 道题：
 47 道单文档题、4 道跨文档题、8 道越权题（无权限用户提问，受限文档不得出现在检索结果中）。
 
-服务启动后导入语料并生成绑定文档 ID 的评测数据集。
+示例语料含受限文档。先为 API 和索引 Worker 开启 ACL，并为 API 设置内部服务密钥。启动两个进程后，在运行脚本的终端设置 `GOV_SERVICE_AGENT_INTERNAL_API_KEY`，再导入语料并生成绑定文档 ID 的评测数据集。
 
 ```powershell
 python scripts/import_enterprise_kb.py --base-url http://127.0.0.1:8010
@@ -377,11 +381,45 @@ python -m enterprise_kb_agent.application.evals.import_dataset materials/evaluat
 企业知识库问答使用 `enterprise-kb-v1.json`，由示例语料导入脚本生成。
 此前评测中保存的业务确认步骤会标记为 `unsupported_turn`。
 
-生产环境需启动独立评测 Worker：
+异步评测需启动独立评测 Worker，API 与 Worker 使用一致的主库、评测库和 RocketMQ 配置：
 
 ```powershell
 python -m enterprise_kb_agent.application.evals.worker
 ```
+
+评测任务和参数保存在主库的 `eval_runs` / `eval_jobs`，两者在同一事务中创建，API 返回 `202`。独立评测库用于回放时的会话、业务夹具和审计隔离。Worker 同时负责投递待发送记录、回收过期执行和消费评测消息；消息仅包含 `run_id`，不传递 Python 函数或数据集正文。Redis 继续用于缓存等其他功能。
+
+| 配置 | 默认值 | 含义 |
+| --- | --- | --- |
+| `GOV_SERVICE_AGENT_EVAL_JOB_TIMEOUT_SECONDS` | 14400 | 每次执行的硬超时，含工作流初始化；到期终止子进程 |
+| `GOV_SERVICE_AGENT_EVAL_JOB_MAX_RETRIES` | 3 | 首次执行之外的最多重试次数 |
+| `GOV_SERVICE_AGENT_EVAL_JOB_RETRY_INTERVAL_SECONDS` | 10 | 重试间隔基数，默认依次为 10、30、90 秒，最大 3600 秒 |
+| `GOV_SERVICE_AGENT_EVAL_WORKER_CONCURRENCY` | 1 | 每个 Worker 的最大并发执行数，也可启动多个实例 |
+| `GOV_SERVICE_AGENT_EVAL_HEARTBEAT_SECONDS` | 20 | 数据库租约和消息不可见时间的续租间隔 |
+| `GOV_SERVICE_AGENT_EVAL_LEASE_SECONDS` | 90 | 数据库执行租约 |
+| `GOV_SERVICE_AGENT_EVAL_INVISIBLE_SECONDS` | 120 | RocketMQ 消息不可见时间，长任务持续续租 |
+
+心跳间隔的三倍不得超过租约或消息不可见时间。每次执行使用 `spawn` 子进程，支持 Windows 和 Linux；关闭 Worker、续租失败或超时时会停止子进程，父进程消失后子进程也会退出。默认每实例执行一个任务，可按模型限额调整并发。
+
+重复消息通过数据库原子领取和执行令牌隔离；失效执行不能再写入明细、评分或最终结果。运行异常、超时和进程崩溃执行有界重试；参数/类型错误直接失败。评分或发布门禁不达标属于已完成的评测，不触发重试。重试从头回放并清除上一次不完整的明细和评分，因此不会累计重复结果；已发出的模型请求和外部 Trace 可能重复，不能保证外部调用恰好一次。
+
+成功结果或下一次重试安排提交数据库后才确认消息。发送失败默认 10 秒后再发，发送后 60 秒仍未领取可重新投递。重试耗尽后 `eval_runs.status=failed`、`eval_jobs.dead_letter=true`，停止自动投递；修复原因后从评测页面重新创建运行。这里由应用记录死信，不另外发送至 MQ 死信 Topic。排查可查询 `eval_jobs.attempts`、`last_error`、`dispatch_error`、`lease_until` 和 `ready_at`。
+
+从 RQ 升级时，先暂停创建新评测，让旧版本 RQ Worker 处理完已排队和运行中的评测，再停止旧 Worker。主库应用 `020_evaluation_queue.sql`，运行 `docker compose run --rm mq-init` 创建评测 Topic 和消费组，将 API / Worker 的 `GOV_SERVICE_AGENT_EVAL_QUEUE_BACKEND` 改为 `rocketmq`，然后部署并启动新版本。旧 `GOV_SERVICE_AGENT_EVAL_QUEUE_NAME` 已移除；历史 RQ 任务不会自动重放，遗留未完成任务需在确认旧 Worker 已停止后重新创建。仅本地同步调试保留 `inline`，生产配置不允许该模式。
+
+队列的 PostgreSQL 集成测试会创建并清理独立临时数据库，需要提供具有建库权限的测试连接。以下命令从临时目录运行，避免加载项目的实际 `.env`：
+
+```powershell
+$env:EVAL_QUEUE_TEST_DATABASE_URL = "postgresql+psycopg://postgres:password@localhost:5432/postgres"
+$evaluationProject = (Get-Location).Path
+$env:PYTHONPATH = "$evaluationProject\src"
+Push-Location $env:TEMP
+try {
+  python -m pytest "$evaluationProject\tests\enterprise_kb_agent_evaluation_queue_test.py" "$evaluationProject\tests\enterprise_kb_agent_worker_test.py" -q
+} finally { Pop-Location }
+```
+
+如需真实 MQ 冒烟测试，额外设置 `EVAL_QUEUE_TEST_ROCKETMQ_ENDPOINTS`，指向已创建默认评测 Topic / 消费组的隔离测试服务；未设置时跳过该项。
 
 固定检索指标会在同一次运行中同时输出 `retrieval_recall_at_5`、
 `retrieval_recall_at_10` 和 `retrieval_mrr_at_10`。启动运行时传入

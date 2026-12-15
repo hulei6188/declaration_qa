@@ -327,8 +327,8 @@ class PostgresGovServiceAgentStore(PostgresStoreBase):
     def review_knowledge_draft(self, **payload) -> dict[str, Any]:
         return self.evaluation.review_knowledge_draft(**payload)
 
-    def publish_knowledge_draft(self, **payload) -> dict[str, Any]:
-        return self.evaluation.publish_knowledge_draft(**payload)
+    def enqueue_knowledge_draft(self, **payload) -> dict[str, Any]:
+        return self.evaluation.enqueue_knowledge_draft(**payload)
 
     def promote_eval_candidate(self, **payload) -> dict[str, Any]:
         return self.evaluation.promote_eval_candidate(**payload)

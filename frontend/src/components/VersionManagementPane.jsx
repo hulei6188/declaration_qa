@@ -105,7 +105,7 @@ export default function VersionManagementPane({
                 )}
               </section>
               <div className="version-result"><CheckCircle2 size={15} /><span>{docManageResult}</span></div>
-              {versionRetryAvailable && <button onClick={onRetryVersion} disabled={versionInFlight}><RefreshCw size={15} />{['failed', 'cancelled'].includes(versionJobStatus) ? '重试更新任务' : '继续查看进度'}</button>}
+              {versionRetryAvailable && <button onClick={onRetryVersion} disabled={versionInFlight}><RefreshCw size={15} />{versionJobStatus === 'failed' ? '重试更新任务' : '继续查看进度'}</button>}
             </>
           )}
         </main>

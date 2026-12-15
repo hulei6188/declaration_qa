@@ -70,6 +70,8 @@ services:
           if sh mqadmin clusterList -n mq-namesrv:9876 | grep -q DefaultCluster; then
             sh mqadmin updateTopic -n mq-namesrv:9876 -c DefaultCluster -t knowledge-sync -w 4 -r 4
             sh mqadmin updateSubGroup -n mq-namesrv:9876 -c DefaultCluster -g knowledge-indexer
+            sh mqadmin updateTopic -n mq-namesrv:9876 -c DefaultCluster -t evaluation-runs -w 4 -r 4
+            sh mqadmin updateSubGroup -n mq-namesrv:9876 -c DefaultCluster -g evaluation-worker
             exit 0
           fi
           sleep 3

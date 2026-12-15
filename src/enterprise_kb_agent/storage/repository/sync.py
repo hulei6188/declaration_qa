@@ -9,7 +9,7 @@ from sqlalchemy import text
 from enterprise_kb_agent.indexing.changes import fingerprint
 from enterprise_kb_agent.indexing.sync.events import ChangePage, DocumentChange
 from enterprise_kb_agent.storage.repository.base import EngineBackedRepository
-from enterprise_kb_agent.storage.repository.jobs import insert_index_job
+from enterprise_kb_agent.storage.repository.jobs import insert_index_job, update_draft_index_status
 
 
 class RevisionConflict(ValueError):
@@ -198,11 +198,14 @@ class SyncRepository(EngineBackedRepository):
                         || jsonb_build_object('attempts', 0, 'dead_letter', false,
                            'manual_retries', coalesce((payload->'retry'->>'manual_retries')::integer, 0) + 1))
                 WHERE job_uid = :job AND status = 'failed'
-                RETURNING job_uid
-            """), {"job": job_id}).scalar_one_or_none()
-            if updated:
-                Delivery(connection, job_id, False).schedule(0)
-            return bool(updated)
+                RETURNING payload->>'evaluation_candidate_id' AS candidate_id
+            """), {"job": job_id}).mappings().first()
+            if updated is None:
+                return False
+            if updated["candidate_id"]:
+                update_draft_index_status(connection, updated["candidate_id"], job_id, "pending")
+            Delivery(connection, job_id, False).schedule(0)
+            return True
 
 
 class Delivery:

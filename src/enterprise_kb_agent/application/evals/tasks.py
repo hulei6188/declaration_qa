@@ -1,4 +1,4 @@
-"""RQ评测任务入口。"""
+"""独立评测子进程的任务入口。"""
 
 from __future__ import annotations
 
@@ -10,12 +10,27 @@ from enterprise_kb_agent.core.config import get_settings
 from enterprise_kb_agent.rag.model_providers.factories import build_agent_model
 
 
-def process_evaluation_run_task(run_id: str, payload: dict) -> dict:
+class AttemptStore:
+    """明细使用令牌校验写入，最终状态交给监督进程原子提交。"""
+
+    def __init__(self, store, run_id, token):
+        self.store = store
+        store.evaluation.execution = (run_id, token)
+
+    def __getattr__(self, name):
+        return getattr(self.store, name)
+
+    def finish_eval_run(self, **result):
+        return result
+
+
+def process_evaluation_run_task(run_id: str, payload: dict, *, attempt_token: str | None = None) -> dict:
     """在独立评测工作流中执行已经持久化的运行。"""
     settings = get_settings()
-    primary_workflow = create_workflow(settings)
-    evaluation_workflow = create_evaluation_workflow(settings)
+    primary_workflow = create_workflow(settings, preload_knowledge=False)
+    evaluation_workflow = None
     try:
+        evaluation_workflow = create_evaluation_workflow(settings)
         use_ragas = bool(payload.get("use_ragas"))
         ragas_evaluator, unavailable_reason = (
             create_ragas_evaluator(evaluation_workflow, settings) if use_ragas else (None, "")
@@ -31,7 +46,8 @@ def process_evaluation_run_task(run_id: str, payload: dict) -> dict:
             )
         runner = EvaluationRunner(
             workflow=evaluation_workflow,
-            store=primary_workflow.audit_store,
+            store=AttemptStore(primary_workflow.audit_store, run_id, attempt_token)
+            if attempt_token else primary_workflow.audit_store,
             ragas_evaluator=ragas_evaluator,
             ragas_requested=use_ragas,
             ragas_unavailable_reason=unavailable_reason,
@@ -50,7 +66,9 @@ def process_evaluation_run_task(run_id: str, payload: dict) -> dict:
             run_id=run_id,
             top_k=int(payload.get("top_k") or 4),
             case_id=str(payload.get("case_id") or ""),
+            raise_errors=bool(attempt_token),
         )
     finally:
-        evaluation_workflow.close()
+        if evaluation_workflow is not None:
+            evaluation_workflow.close()
         primary_workflow.close()

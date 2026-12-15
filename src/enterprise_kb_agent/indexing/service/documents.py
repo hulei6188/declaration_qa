@@ -43,6 +43,8 @@ def process_document_index(
 ) -> dict[str, Any]:
     """处理单篇知识文档的索引入库。"""
     stage_callback = stage_callback or (lambda *args, **kwargs: None)
+    if payload.get("sync") and not settings.acl_enabled and "all" not in (payload.get("metadata") or {}).get("acl_tokens", []):
+        raise ValueError("同步受限文档前请先在索引 Worker 启用 ACL")
     input_type = str(payload.get("input_type") or "text")
     uploaded_data = b""
     uploaded_blocks = []

@@ -41,8 +41,8 @@ def production_readiness_errors(settings: GovServiceAgentSettings) -> list[str]:
             errors.append("GOV_SERVICE_AGENT_EVAL_DATABASE_URL is required when evaluation is enabled in production")
         elif settings.effective_evaluation_database_url == settings.effective_database_url:
             errors.append("GOV_SERVICE_AGENT_EVAL_DATABASE_URL must differ from GOV_SERVICE_AGENT_DATABASE_URL in production")
-        if settings.evaluation_queue_backend.lower() != "rq":
-            errors.append("GOV_SERVICE_AGENT_EVAL_QUEUE_BACKEND=rq is required when evaluation is enabled in production")
+        if settings.evaluation_queue_backend.lower() != "rocketmq":
+            errors.append("GOV_SERVICE_AGENT_EVAL_QUEUE_BACKEND=rocketmq is required when evaluation is enabled in production")
         if not settings.evaluation_pii_salt:
             errors.append("GOV_SERVICE_AGENT_EVAL_PII_SALT is required when evaluation is enabled in production")
         if settings.evaluation_judge_enabled:

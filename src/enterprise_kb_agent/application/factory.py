@@ -28,6 +28,7 @@ def create_workflow(
     *,
     runtime_database_url: str | None = None,
     knowledge_database_url: str | None = None,
+    preload_knowledge: bool = True,
 ) -> GovServiceAgentWorkflow:
     """按配置创建完整政务服务智能体工作流。"""
     settings = settings or get_settings()
@@ -132,7 +133,7 @@ def create_workflow(
     # 先读取修订再加载快照，加载期间提交的变更会在下一次请求中被检测到。
     if hasattr(knowledge_store, "knowledge_base_revision"):
         rag_engine.cache_revision = knowledge_store.knowledge_base_revision()
-    if hasattr(knowledge_store, "list_indexed_knowledge"):
+    if preload_knowledge and hasattr(knowledge_store, "list_indexed_knowledge"):
         if use_external_chunk_store:
             rag_engine.load_indexed_data(knowledge_store.list_documents(), [])
         else:
@@ -141,7 +142,7 @@ def create_workflow(
                 rag_engine.load_indexed_data(stored_documents, stored_chunks)
             elif stored_documents and settings.vector_backend != "milvus":
                 rag_engine.rebuild(stored_documents)
-    elif not settings.seed_knowledge:
+    elif preload_knowledge and not settings.seed_knowledge:
         rag_engine.rebuild([])
 
     query_image_ocr_client = (

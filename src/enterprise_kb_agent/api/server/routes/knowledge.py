@@ -54,18 +54,12 @@ def register_knowledge_routes(app):
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"job_id": event.job_id, "document_id": event.document_id, "duplicate": not accepted}
 
-    @app.post("/api/declaration-qa/knowledge/reindex", response_model=ReindexResponse)
+    @app.post("/api/declaration-qa/knowledge/reindex", response_model=ReindexResponse, status_code=202)
     def reindex_documents(context: RequestContext = Depends(auth_context)):
         """创建知识库重建索引任务。"""
         require_service_or_user(context, settings)
         job = require_index_store().create_index_job(job_type="knowledge_base_reindex", payload={})
-        final_job = index_job_store.get_index_job(job["job_uid"]) or job
-        final_payload = final_job.get("payload") or {}
-        return ReindexResponse(
-            job_id=job["job_uid"],
-            documents_indexed=int(final_payload.get("documents_indexed") or 0),
-            chunks_indexed=int(final_payload.get("chunks_indexed") or 0),
-        )
+        return ReindexResponse(job_id=job["job_uid"])
 
     @app.get("/api/declaration-qa/index-jobs/{job_id}", response_model=IndexJobResponse)
     def get_index_job(job_id: str, context: RequestContext = Depends(auth_context)):
@@ -78,7 +72,7 @@ def register_knowledge_routes(app):
             raise HTTPException(status_code=404, detail="Index job not found")
         return item
 
-    @app.post("/api/declaration-qa/index-jobs/{job_id}/retry", response_model=RetryIndexJobResponse)
+    @app.post("/api/declaration-qa/index-jobs/{job_id}/retry", response_model=RetryIndexJobResponse, status_code=202)
     def retry_index_job(job_id: str, context: RequestContext = Depends(auth_context)):
         """重试已失败的索引任务，保留原始输入和失败记录。"""
         require_service_or_user(context, settings)
@@ -88,17 +82,19 @@ def register_knowledge_routes(app):
         if not store.get_index_job(job_id):
             raise HTTPException(status_code=404, detail="Index job not found")
         if not SyncRepository(store.engine).retry(job_id):
-            raise HTTPException(status_code=409, detail="只可重试已失败的 RocketMQ 索引任务")
+            raise HTTPException(status_code=409, detail="任务正在处理、未失败或已被后续管理操作取代，无法重试")
         return {**store.get_index_job(job_id), "retried": True}
 
-    @app.delete("/api/declaration-qa/knowledge/documents/{document_id}", response_model=DeleteDocumentResponse)
+    @app.delete("/api/declaration-qa/knowledge/documents/{document_id}", response_model=DeleteDocumentResponse, status_code=202)
     def delete_document(document_id: str, context: RequestContext = Depends(auth_context)):
         """删除知识文档及相关片段。"""
         require_service_or_user(context, settings)
-        job = require_index_store().create_index_job(job_type="document_delete", payload={"document_id": document_id})
-        final_job = index_job_store.get_index_job(job["job_uid"]) or job
-        final_payload = final_job.get("payload") or {}
-        return DeleteDocumentResponse(document_id=document_id, deleted=bool(final_payload.get("deleted")), job_id=job["job_uid"])
+        source = get_document_record(document_id) or {}
+        job = require_index_store().create_index_job(
+            job_type="document_delete",
+            payload={"document_id": document_id, "version_group_uid": source.get("version_group_uid") or document_id},
+        )
+        return DeleteDocumentResponse(document_id=document_id, job_id=job["job_uid"])
 
     @app.get("/api/declaration-qa/knowledge/documents", response_model=list[KnowledgeDocumentAdminRecord])
     def list_knowledge_documents(status: str | None = None, context: RequestContext = Depends(auth_context)):
@@ -106,7 +102,7 @@ def register_knowledge_routes(app):
         require_service_or_user(context, settings)
         return list_document_records(status=status)
 
-    @app.post("/api/declaration-qa/knowledge/documents/{document_id}/publish", response_model=DocumentStatusResponse)
+    @app.post("/api/declaration-qa/knowledge/documents/{document_id}/publish", response_model=DocumentStatusResponse, status_code=202)
     def publish_document(document_id: str, context: RequestContext = Depends(auth_context)):
         """发布指定知识文档。"""
         require_service_or_user(context, settings)
@@ -115,14 +111,14 @@ def register_knowledge_routes(app):
         payload = enqueue_document_refresh(document_id, {"status": "published", "rollout_percent": rollout})
         return DocumentStatusResponse(document_id=document_id, status=payload["status"], job_id=payload["job_id"])
 
-    @app.post("/api/declaration-qa/knowledge/documents/{document_id}/unpublish", response_model=DocumentStatusResponse)
+    @app.post("/api/declaration-qa/knowledge/documents/{document_id}/unpublish", response_model=DocumentStatusResponse, status_code=202)
     def unpublish_document(document_id: str, context: RequestContext = Depends(auth_context)):
         """下线指定知识文档。"""
         require_service_or_user(context, settings)
         payload = enqueue_document_refresh(document_id, {"status": "deprecated"})
         return DocumentStatusResponse(document_id=document_id, status=payload["status"], job_id=payload["job_id"])
 
-    @app.post("/api/declaration-qa/knowledge/documents/{document_id}/rollout", response_model=DocumentRolloutResponse)
+    @app.post("/api/declaration-qa/knowledge/documents/{document_id}/rollout", response_model=DocumentRolloutResponse, status_code=202)
     def update_document_rollout(document_id: str, request: DocumentRolloutRequest, context: RequestContext = Depends(auth_context)):
         """调整知识文档灰度比例。"""
         require_service_or_user(context, settings)
@@ -146,7 +142,7 @@ def register_knowledge_routes(app):
             changed=bool(added or removed),
         )
 
-    @app.post("/api/declaration-qa/knowledge/documents/rollback", response_model=DocumentStatusResponse)
+    @app.post("/api/declaration-qa/knowledge/documents/rollback", response_model=DocumentStatusResponse, status_code=202)
     def rollback_document(request: DocumentRollbackRequest, context: RequestContext = Depends(auth_context)):
         """将文档版本组回滚到指定版本。"""
         require_service_or_user(context, settings)

@@ -123,7 +123,7 @@ if not errorlevel 1 (
     )
 )
 
-findstr /I /X "GOV_SERVICE_AGENT_EVAL_QUEUE_BACKEND=rq" .env >nul 2>nul
+findstr /I /X "GOV_SERVICE_AGENT_EVAL_QUEUE_BACKEND=rocketmq" .env >nul 2>nul
 if not errorlevel 1 (
     powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^python(.exe)?$' -and $_.CommandLine -match '-m enterprise_kb_agent.application.evals.worker' }; if ($p) { exit 0 } else { exit 1 }" >nul 2>nul
     if errorlevel 1 (
@@ -204,7 +204,7 @@ exit /b %errorlevel%
 :run_eval_worker
 title Enterprise Knowledge Agent Evaluation Worker
 set "PYTHONPATH=%PROJECT_ROOT%src"
-echo Starting RQ evaluation worker with conda environment "%CONDA_ENV%" ...
+echo Starting RocketMQ evaluation worker with conda environment "%CONDA_ENV%" ...
 "%PYTHON_EXE%" -m enterprise_kb_agent.application.evals.worker
 exit /b %errorlevel%
 

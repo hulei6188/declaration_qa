@@ -329,7 +329,7 @@ export default function App() {
     if (!versionJobId || versionInFlight) return;
     setVersionInFlight(true);
     try {
-      if (['failed', 'cancelled'].includes(versionJobStatus)) await retryIndexJob(versionJobId);
+      if (versionJobStatus === 'failed') await retryIndexJob(versionJobId);
       await finishVersionJob({ job_id: versionJobId });
     } catch (e) {
       setDocManageResult(`版本处理失败：${e.message}`);
@@ -432,7 +432,7 @@ export default function App() {
           onCompareVersion={doCompareVersion}
           onRollback={doRollback}
           versionInFlight={versionInFlight}
-          versionRetryAvailable={Boolean(versionJobId && versionJobStatus && versionJobStatus !== 'succeeded')}
+          versionRetryAvailable={Boolean(versionJobId && ['pending', 'running', 'failed'].includes(versionJobStatus))}
           versionJobStatus={versionJobStatus}
           onRetryVersion={doRetryVersion}
           sidebarCollapsed={sidebarCollapsed}

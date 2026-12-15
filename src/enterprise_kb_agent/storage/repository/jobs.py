@@ -82,6 +82,8 @@ class IndexJobRepository(EngineBackedRepository):
             params["payload"] = payload
         with self.engine.begin() as connection:
             row = connection.execute(stmt, params).mappings().first()
+            if row and (candidate_id := row["payload"].get("evaluation_candidate_id")):
+                update_draft_index_status(connection, candidate_id, job_uid, status)
         if not row:
             raise ValueError("Index job not found")
         return dict(row)
@@ -95,3 +97,17 @@ class IndexJobRepository(EngineBackedRepository):
             ).mappings().first()
         return dict(row) if row else None
 
+
+def update_draft_index_status(connection, candidate_id: str, job_id: str, status: str) -> None:
+    """索引结果与草稿状态共用事务，并且只回写提交当前任务的草稿。"""
+    draft_status = {"succeeded": "published", "failed": "failed", "cancelled": "failed", "pending": "indexing"}.get(status)
+    if not draft_status:
+        return
+    connection.execute(text("""
+        UPDATE declaration_qa.eval_candidates
+        SET knowledge_draft = knowledge_draft || jsonb_build_object('status', CAST(:status AS TEXT))
+              || CASE WHEN CAST(:status AS TEXT) = 'published'
+                      THEN jsonb_build_object('published_at', CURRENT_TIMESTAMP) ELSE '{}'::jsonb END,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE candidate_uid = :uid AND knowledge_draft->>'job_id' = :job
+    """), {"uid": candidate_id, "job": job_id, "status": draft_status})

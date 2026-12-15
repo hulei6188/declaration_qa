@@ -8,6 +8,7 @@ from fastapi import Depends, HTTPException, Query, Response, status
 
 from enterprise_kb_agent.api.auth import RequestContext, require_evaluation_admin
 from enterprise_kb_agent.api.schemas import (
+    DocumentVersionRequest,
     EvaluationAnnotationRequest,
     EvaluationCandidatePromoteRequest,
     EvaluationCandidateResponse,
@@ -25,9 +26,7 @@ from enterprise_kb_agent.api.schemas import (
     EvaluationRunResponse,
 )
 from enterprise_kb_agent.api.server.dependencies import auth_context
-from enterprise_kb_agent.api.server.knowledge_admin import ensure_knowledge_base_fresh
-from enterprise_kb_agent.api.server.knowledge_admin import create_version
-from enterprise_kb_agent.api.schemas import DocumentVersionRequest
+from enterprise_kb_agent.api.server.knowledge_admin import create_version, ensure_knowledge_base_fresh
 from enterprise_kb_agent.api.server.runtime import evaluation_queue, require_index_store, settings, workflow
 from enterprise_kb_agent.application.evals.candidates import mine_candidates
 from enterprise_kb_agent.application.evals.comparison import compare_runs
@@ -68,18 +67,8 @@ def register_evaluation_routes(app):
             "case_id": case_id,
         }
         trigger_source = "single_case" if case_id and request.trigger_source == "manual" else request.trigger_source
-        run = workflow.audit_store.create_eval_run(
-            dataset_id=dataset_id,
-            note=request.note,
-            top_k=request.top_k,
-            baseline_run_id=request.baseline_run_id,
-            trigger_source=trigger_source,
-            runtime_snapshot=snapshot,
-            git_commit=request.git_commit,
-            status="queued",
-        )
-        queued = evaluation_queue.enqueue(
-            run["run_id"],
+        run = evaluation_queue.submit(
+            workflow.audit_store,
             {
                 "dataset_id": dataset_id,
                 "case_id": case_id,
@@ -87,11 +76,17 @@ def register_evaluation_routes(app):
                 "use_ragas": use_ragas,
                 "run_retrieval_ablation": request.run_retrieval_ablation,
             },
+            dataset_id=dataset_id,
+            note=request.note,
+            top_k=request.top_k,
+            baseline_run_id=request.baseline_run_id,
+            trigger_source=trigger_source,
+            runtime_snapshot=snapshot,
+            git_commit=request.git_commit,
         )
-        if queued.get("backend") == "inline":
-            return queued["result"]
-        response.status_code = status.HTTP_202_ACCEPTED
-        return workflow.audit_store.get_eval_run(run["run_id"])
+        if evaluation_queue.backend != "inline":
+            response.status_code = status.HTTP_202_ACCEPTED
+        return run
 
     @app.post("/api/declaration-qa/evaluation/datasets", response_model=EvaluationDatasetResponse)
     def create_evaluation_dataset(request: EvaluationDatasetRequest, context: RequestContext = Depends(auth_context)):
@@ -274,7 +269,7 @@ def register_evaluation_routes(app):
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    @app.post("/api/declaration-qa/evaluation/candidates/{candidate_id}/knowledge-draft/publish", response_model=EvaluationCandidateResponse)
+    @app.post("/api/declaration-qa/evaluation/candidates/{candidate_id}/knowledge-draft/publish", response_model=EvaluationCandidateResponse, status_code=202)
     def publish_candidate_knowledge_draft(candidate_id: str, context: RequestContext = Depends(auth_context)):
         require_evaluation_admin(context, settings)
         candidate = workflow.audit_store.get_eval_candidate(candidate_id)
@@ -323,27 +318,18 @@ def register_evaluation_routes(app):
                 "effective_end_time": None,
                 "metadata": {"source": "badcase", "candidate_id": candidate_id},
             }
-        require_index_store().create_index_job(
-            job_type="document_index",
-            payload={
-                "input_type": "text", "document_id": new_document_id,
-                "title": version_payload["title"], "content": version_payload["content"],
-                "filename": version_payload.get("filename", ""), "content_type": version_payload.get("content_type", "text/plain"),
-                "region_code": version_payload.get("region_code", "340000"), "policy_version": version_payload.get("policy_version", "2025"),
-                "source_url": version_payload.get("source_url", ""), "audit_node": version_payload.get("audit_node", "badcase_feedback"),
-                "status": "published", "version_group_uid": version_payload.get("version_group_uid", new_document_id),
-                "version_no": version_payload.get("version_no", 1), "rollout_percent": 100,
-                "change_note": version_payload.get("change_note") or draft.get("change_note") or "Badcase 知识修订",
-                "effective_start_time": version_payload.get("effective_start_time"), "effective_end_time": version_payload.get("effective_end_time"),
-                "metadata": version_payload.get("metadata") or {},
-            },
-        )
         try:
-            updated = workflow.audit_store.publish_knowledge_draft(candidate_id=candidate_id, document_id=new_document_id)
+            return require_index_store().enqueue_knowledge_draft(
+                candidate_id=candidate_id,
+                expected_draft=draft,
+                payload={
+                    **version_payload,
+                    "input_type": "text", "status": "published", "rollout_percent": 100,
+                    "change_note": draft.get("change_note") or "Badcase 知识修订",
+                },
+            )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        ensure_knowledge_base_fresh(force=True)
-        return updated
 
     @app.post("/api/declaration-qa/evaluation/candidates/{candidate_id}/promote", response_model=EvaluationCaseResponse)
     def promote_evaluation_candidate(

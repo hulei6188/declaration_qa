@@ -97,7 +97,8 @@ def main() -> None:
             return
         from enterprise_kb_agent.application.factory import create_workflow
 
-        workflow = create_workflow(settings)
+        # 增量任务按文档回表，只有显式的全量重建任务需要读取整个知识库。
+        workflow = create_workflow(settings, preload_knowledge=False)
         try:
             workers = 1 + len(sources) + int(settings.confluence_webhook_enabled)
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="knowledge-sync") as pool:

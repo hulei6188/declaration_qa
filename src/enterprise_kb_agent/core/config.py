@@ -80,8 +80,15 @@ class GovServiceAgentSettings(BaseSettings):
     ragas_timeout_seconds: int = Field(default=60, alias="GOV_SERVICE_AGENT_RAGAS_TIMEOUT_SECONDS")
     ragas_max_retries: int = Field(default=1, alias="GOV_SERVICE_AGENT_RAGAS_MAX_RETRIES")
     evaluation_queue_backend: str = Field(default="inline", alias="GOV_SERVICE_AGENT_EVAL_QUEUE_BACKEND")
-    evaluation_queue_name: str = Field(default="gov-service-agent-evaluation", alias="GOV_SERVICE_AGENT_EVAL_QUEUE_NAME")
-    evaluation_job_timeout_seconds: int = Field(default=14400, alias="GOV_SERVICE_AGENT_EVAL_JOB_TIMEOUT_SECONDS")
+    evaluation_rocketmq_topic: str = Field(default="evaluation-runs", min_length=1, alias="GOV_SERVICE_AGENT_EVAL_ROCKETMQ_TOPIC")
+    evaluation_rocketmq_group: str = Field(default="evaluation-worker", min_length=1, alias="GOV_SERVICE_AGENT_EVAL_ROCKETMQ_GROUP")
+    evaluation_job_timeout_seconds: int = Field(default=14400, ge=1, alias="GOV_SERVICE_AGENT_EVAL_JOB_TIMEOUT_SECONDS")
+    evaluation_job_max_retries: int = Field(default=3, ge=0, le=20, alias="GOV_SERVICE_AGENT_EVAL_JOB_MAX_RETRIES")
+    evaluation_job_retry_interval_seconds: int = Field(default=10, ge=1, alias="GOV_SERVICE_AGENT_EVAL_JOB_RETRY_INTERVAL_SECONDS")
+    evaluation_worker_concurrency: int = Field(default=1, ge=1, le=16, alias="GOV_SERVICE_AGENT_EVAL_WORKER_CONCURRENCY")
+    evaluation_heartbeat_seconds: int = Field(default=20, ge=1, alias="GOV_SERVICE_AGENT_EVAL_HEARTBEAT_SECONDS")
+    evaluation_lease_seconds: int = Field(default=90, ge=10, alias="GOV_SERVICE_AGENT_EVAL_LEASE_SECONDS")
+    evaluation_invisible_seconds: int = Field(default=120, ge=10, le=43200, alias="GOV_SERVICE_AGENT_EVAL_INVISIBLE_SECONDS")
     evaluation_judge_enabled: bool = Field(default=False, alias="GOV_SERVICE_AGENT_EVAL_JUDGE_ENABLED")
     evaluation_judge_model: str = Field(default="", alias="GOV_SERVICE_AGENT_EVAL_JUDGE_MODEL")
     evaluation_judge_api_base: str = Field(default="", alias="GOV_SERVICE_AGENT_EVAL_JUDGE_API_BASE")
@@ -188,6 +195,17 @@ class GovServiceAgentSettings(BaseSettings):
     )
 
     seed_knowledge: bool = Field(default=False, alias="GOV_SERVICE_AGENT_SEED_KNOWLEDGE")
+
+    @model_validator(mode="after")
+    def validate_evaluation_queue(self) -> "GovServiceAgentSettings":
+        self.evaluation_queue_backend = self.evaluation_queue_backend.strip().lower()
+        if self.evaluation_queue_backend not in {"inline", "rocketmq"}:
+            raise ValueError("GOV_SERVICE_AGENT_EVAL_QUEUE_BACKEND must be inline or rocketmq; drain old RQ jobs before migration")
+        if self.evaluation_rocketmq_topic == self.rocketmq_topic or self.evaluation_rocketmq_group == self.rocketmq_group:
+            raise ValueError("Evaluation RocketMQ topic and consumer group must differ from indexing")
+        if self.evaluation_heartbeat_seconds * 3 > min(self.evaluation_lease_seconds, self.evaluation_invisible_seconds):
+            raise ValueError("Evaluation lease and invisible duration must be at least three heartbeat intervals")
+        return self
 
     @model_validator(mode="after")
     def require_confluence_acl(self) -> "GovServiceAgentSettings":

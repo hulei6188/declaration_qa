@@ -79,7 +79,9 @@ def test_answer_keywords_are_grounded_in_the_source_documents():
 @pytest.fixture(scope="module")
 def corpus_workflow():
     """通过真实入库管道把整套语料导入内存引擎，并开启访问控制。"""
-    settings = GovServiceAgentSettings(_env_file=None, GOV_SERVICE_AGENT_ATTACHMENT_INDEXING_ENABLED=False)
+    settings = GovServiceAgentSettings(
+        _env_file=None, GOV_SERVICE_AGENT_ATTACHMENT_INDEXING_ENABLED=False, GOV_SERVICE_AGENT_ACL_ENABLED=True,
+    )
     workflow = GovServiceAgentWorkflow(
         rag_engine=InMemoryRAGEngine(),
         intent_router=StaticIntentRouter(

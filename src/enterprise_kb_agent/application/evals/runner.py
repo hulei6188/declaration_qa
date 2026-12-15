@@ -86,6 +86,7 @@ class EvaluationRunner:
         trigger_source: str = "manual",
         git_commit: str = "",
         case_id: str = "",
+        raise_errors: bool = False,
     ) -> dict[str, Any]:
         if run_id is None:
             run = self.store.create_eval_run(
@@ -158,6 +159,8 @@ class EvaluationRunner:
                 gate_result=gate,
             )
         except Exception as exc:
+            if raise_errors:
+                raise
             return self.store.finish_eval_run(
                 run_id=run_id,
                 status="failed",

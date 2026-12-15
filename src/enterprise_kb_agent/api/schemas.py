@@ -119,8 +119,9 @@ class ApplicationMaterialUploadResponse(BaseModel):
 class ReindexResponse(BaseModel):
     """知识库重建索引响应模型。"""
     job_id: str
-    documents_indexed: int
-    chunks_indexed: int
+    status: str = "pending"
+    documents_indexed: int | None = None
+    chunks_indexed: int | None = None
 
 
 class IndexJobResponse(BaseModel):
@@ -142,8 +143,9 @@ class RetryIndexJobResponse(IndexJobResponse):
 class DeleteDocumentResponse(BaseModel):
     """知识文档删除响应模型。"""
     document_id: str
-    deleted: bool
-    job_id: str | None = None
+    job_id: str
+    status: str = "pending"
+    deleted: bool | None = None
 
 
 class KnowledgeDocumentAdminRecord(BaseModel):

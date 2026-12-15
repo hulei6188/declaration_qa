@@ -404,7 +404,7 @@ def test_production_requires_isolated_eval_database_queue_and_pii_salt():
     )
     errors = production_readiness_errors(settings)
     assert "GOV_SERVICE_AGENT_EVAL_DATABASE_URL must differ from GOV_SERVICE_AGENT_DATABASE_URL in production" in errors
-    assert "GOV_SERVICE_AGENT_EVAL_QUEUE_BACKEND=rq is required when evaluation is enabled in production" in errors
+    assert "GOV_SERVICE_AGENT_EVAL_QUEUE_BACKEND=rocketmq is required when evaluation is enabled in production" in errors
     assert "GOV_SERVICE_AGENT_EVAL_PII_SALT is required when evaluation is enabled in production" in errors
 
 

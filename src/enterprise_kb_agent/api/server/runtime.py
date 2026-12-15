@@ -32,7 +32,7 @@ def require_index_store():
 
 
 def process_evaluation_inline(run_id: str, payload: dict) -> dict:
-    """开发模式内联执行；生产模式由RQ Worker执行。"""
+    """开发模式内联执行；生产模式由独立 RocketMQ 评测 Worker 执行。"""
     evaluation_workflow = create_evaluation_workflow(settings) if settings.effective_evaluation_database_url else workflow
     owns_workflow = evaluation_workflow is not workflow
     try:
