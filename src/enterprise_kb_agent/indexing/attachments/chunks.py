@@ -753,6 +753,8 @@ def attachment_base_metadata(
     """构建附件 chunk 共享元数据。"""
     return {
         **document_metadata,
+        **{key: extracted.metadata[key] for key in ("confluence_attachment_id", "confluence_attachment_version")
+           if key in extracted.metadata},
         "chunk_type": semantic_type,
         "attachment_index": extracted.ref.index,
         "attachment_name": extracted.ref.name,

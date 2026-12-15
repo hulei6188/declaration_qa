@@ -25,6 +25,7 @@ CONFIGURATION_KEYS = (
     "llamaparse_base_url", "llamaparse_result_type", "mineru_api_url", "ocr_api_url", "ocr_model", "chonkie_text_max_chars", "chonkie_text_min_chars",
     "image_summary_enabled", "image_summary_api_url", "image_summary_model", "image_summary_max_tokens",
     "chonkie_table_max_chars", "attachment_indexing_enabled", "attachment_max_per_document",
+    "confluence_attachments_enabled", "attachment_max_bytes",
     "attachment_pdf_ocr_fallback_enabled", "attachment_pdf_ocr_max_pages", "attachment_pdf_ocr_dpi",
     "legacy_doc_conversion_enabled", "legacy_doc_converter_command", "openai_api_base",
 )

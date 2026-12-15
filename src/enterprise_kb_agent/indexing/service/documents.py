@@ -28,6 +28,7 @@ from enterprise_kb_agent.indexing.service.workflow_index import index_document_f
 from enterprise_kb_agent.rag.engine.constants import CHUNKING_CHONKIE, CHUNKING_MINERU
 from enterprise_kb_agent.rag.engine.chunking import normalize_chunking_strategy
 from enterprise_kb_agent.rag.retrieval import sanitize_metadata
+from enterprise_kb_agent.rag.access import ACL_DENY_ALL_TOKEN
 
 if TYPE_CHECKING:
     from enterprise_kb_agent.application.workflow import GovServiceAgentWorkflow
@@ -92,6 +93,20 @@ def process_document_index(
                 value = existing.get(key) or existing_metadata.get(key)
                 dates[key] = value.isoformat() if hasattr(value, "isoformat") else value
             payload = {**payload, **dates, "metadata": {**(payload.get("metadata") or {}), **dates}}
+    if existing and (payload.get("sync") or {}).get("source") == "confluence":
+        # 附件失败不能阻止收回旧权限；也不能向新增读者暴露旧版本正文。
+        old_acl = set((existing.get("metadata") or {}).get("acl_tokens") or ["all"])
+        new_acl = set((payload.get("metadata") or {}).get("acl_tokens") or [ACL_DENY_ALL_TOKEN])
+        safe_acl = new_acl if "all" in old_acl else old_acl if "all" in new_acl else old_acl & new_acl
+        safe_acl = safe_acl or {ACL_DENY_ALL_TOKEN}
+        if safe_acl != old_acl:
+            from enterprise_kb_agent.indexing.service.refresh import process_document_refresh
+
+            stage_callback("acl", 16, "正在收回旧索引中已失效的读取权限", {})
+            process_document_refresh(
+                {"document_id": payload["document_id"], "changes": {"acl_tokens": sorted(safe_acl)}},
+                workflow=workflow, job_uid=job_uid,
+            )
     stage_callback("extract", 20, "正在解析文档", {})
     if input_type == "file":
         data = uploaded_data

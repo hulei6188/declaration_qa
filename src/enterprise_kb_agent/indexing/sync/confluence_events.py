@@ -41,10 +41,14 @@ _CONTENT_EVENTS = {
     "content_created", "content_updated", "content_removed", "content_trashed", "content_restored",
     "content_permissions_updated", "content_permission_updated", "permissions_updated",
 }
+_ATTACHMENT_EVENTS = {
+    "attachment_created", "attachment_updated", "attachment_removed", "attachment_deleted",
+    "attachment_trashed", "attachment_restored", "attachment_moved",
+}
 
 
 def webhook_page_id(payload: object, event_key: str = "") -> str | None:
-    """兼容 Data Center、Connect 和 Forge。忽略非页面事件，拒绝缺失或非法页面 ID。"""
+    """页面或附件通知均只定位所属页面；附件变更由 Worker 重新枚举。"""
     if not isinstance(payload, dict):
         raise ConfluenceError("通知需要 JSON 对象")
     event = payload.get("eventType") or payload.get("event") or payload.get("webhookEvent") or event_key
@@ -52,7 +56,22 @@ def webhook_page_id(payload: object, event_key: str = "") -> str | None:
         raise ConfluenceError("通知事件类型无效")
     if event.startswith("avi:confluence:") and event.endswith(":page"):
         event = "page_" + event[len("avi:confluence:"):-len(":page")]
+    if event.startswith("avi:confluence:") and event.endswith(":attachment"):
+        event = "attachment_" + event[len("avi:confluence:"):-len(":attachment")]
     event = event.removeprefix("confluence:")
+    if event in _ATTACHMENT_EVENTS:
+        page = payload.get("page")
+        if isinstance(page, dict) and page.get("type", page.get("contentType", "page")) == "page":
+            return numeric_id(page.get("id"))
+        attachment = payload.get("attachment", payload.get("content"))
+        if not isinstance(attachment, dict):
+            return None  # 未携带所属页面的通知由轮询补齐，绝不把附件 ID 当成页面 ID。
+        container = attachment.get("container")
+        if isinstance(container, dict) and container.get("type", container.get("contentType")) == "page":
+            return numeric_id(container.get("id"))
+        if attachment.get("containerType") == "page":
+            return numeric_id(attachment.get("containerId"))
+        return None
     if event and event not in _PAGE_EVENTS and event not in _CONTENT_EVENTS:
         return None
 

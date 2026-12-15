@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from enterprise_kb_agent.core.domain import KnowledgeChunk, KnowledgeDocument
 from enterprise_kb_agent.indexing.changes import INGESTION_KEY, indexed_document_record
 from enterprise_kb_agent.indexing.service.documents import parse_optional_date
 from enterprise_kb_agent.indexing.service.workflow_index import index_document_for_workflow
+from enterprise_kb_agent.indexing.sync.events import source_acl_tokens
 
 
 def process_document_refresh(payload, *, workflow, job_uid="", stage_callback=None):
@@ -26,6 +29,8 @@ def process_document_refresh(payload, *, workflow, job_uid="", stage_callback=No
     for key in ("effective_start_time", "effective_end_time"):
         if key in changes:
             metadata[key] = changes[key]
+    if "acl_tokens" in changes:
+        metadata["acl_tokens"] = source_acl_tokens(changes["acl_tokens"])
     getter = getattr(workflow.audit_store, "get_document_chunks", None)
     if callable(getter):
         chunks = getter(document_id)
@@ -40,6 +45,8 @@ def process_document_refresh(payload, *, workflow, job_uid="", stage_callback=No
                 "effective_start_time": parse_optional_date(chunk.get("effective_start_time")),
                 "effective_end_time": parse_optional_date(chunk.get("effective_end_time")),
             }) for chunk in snapshot.get("chunks") or []]
+    if "acl_tokens" in changes:
+        chunks = [replace(chunk, metadata={**chunk.metadata, "acl_tokens": metadata["acl_tokens"]}) for chunk in chunks]
     document = KnowledgeDocument(
         id=document_id, title=str(record.get("title") or ""), content=str(record.get("raw_text") or ""),
         filename=str(record.get("filename") or ""), content_type=str(record.get("content_type") or "text/plain"),

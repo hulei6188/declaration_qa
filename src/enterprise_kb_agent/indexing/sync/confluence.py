@@ -17,6 +17,7 @@ from enterprise_kb_agent.core.config import GovServiceAgentSettings
 from enterprise_kb_agent.indexing.changes import fingerprint
 from enterprise_kb_agent.indexing.sync.confluence_events import ConfluenceError, numeric_id, site_prefix, site_url
 from enterprise_kb_agent.indexing.sync.confluence_permissions import ConfluencePermissions
+from enterprise_kb_agent.indexing.sync.confluence_attachments import MANIFEST_KEY, list_page_attachments
 from enterprise_kb_agent.indexing.sync.events import ChangePage, DocumentChange, source_acl_tokens
 from enterprise_kb_agent.rag.access import ACL_DENY_ALL_TOKEN
 from enterprise_kb_agent.storage.repository.sync import SyncRepository
@@ -86,6 +87,7 @@ class ConfluenceSource:
             raise ValueError("Confluence 全员可见不能与受限 ACL 混用")
         self.policy = fingerprint([self.acl_mode, self.acl])
         self.prefix = site_prefix(self.site)
+        self.attachments_enabled = settings.confluence_attachments_enabled and settings.attachment_indexing_enabled
 
     def _session(self) -> requests.Session:
         session = requests.Session()
@@ -203,13 +205,16 @@ class ConfluenceSource:
         # 维持文档记录但拒绝所有本地主体，等待目录映射或源权限恢复。
         return readers or [ACL_DENY_ALL_TOKEN]
 
-    def _unchanged(self, old: dict, space_key: str, version: int, policy: str | None = None) -> bool:
+    def _unchanged(self, old: dict, space_key: str, version: int, policy: str | None = None,
+                   attachments: list[dict] | None = None) -> bool:
         return (old.get("version") == version and old.get("space") == space_key
-                and old.get("policy") == (policy or self.policy))
+                and old.get("policy") == (policy or self.policy)
+                and old.get("attachments") == fingerprint(attachments or []))
 
     def _save(
         self, repo: SyncRepository, page_id: str, previous: str, space_key: str, page: dict | None,
         acl_tokens: list[str] | None = None,
+        attachments: list[dict] | None = None,
     ) -> int | None:
         # 删除、恢复、调整可见范围均可能不增加 Confluence 版本，另行维护单调事件序号。
         old = json.loads(previous) if previous else {}
@@ -226,10 +231,11 @@ class ConfluenceSource:
                 raise ConfluenceError("继承模式缺少已解析的页面 ACL")
             acl_tokens = self.acl if acl_tokens is None else acl_tokens
         page_policy = self._policy(acl_tokens) if page is not None else self.policy
-        if page is not None and self._unchanged(old, space_key, version, page_policy):
+        if page is not None and self._unchanged(old, space_key, version, page_policy, attachments):
             return 0
         revision = max(old.get("revision", 0) + 1, version)
-        state = {"revision": revision, "version": version, "space": space_key, "policy": page_policy}
+        state = {"revision": revision, "version": version, "space": space_key, "policy": page_policy,
+                 "attachments": fingerprint(attachments or [])}
         fields = dict(source="confluence", external_id=f"{self.site}/pages/{page_id}", revision=revision)
         if page is None:
             state["last_version"] = last_version
@@ -244,7 +250,8 @@ class ConfluenceSource:
                 source_url=f"{self.site}/pages/viewpage.action?pageId={page_id}",
                 metadata={"acl_tokens": acl_tokens, "confluence_acl_mode": self.acl_mode,
                           "confluence_space_key": space_key, "confluence_page_id": page_id,
-                          "confluence_version": version},
+                          "confluence_version": version, "confluence_site_url": self.site,
+                          MANIFEST_KEY: attachments or []},
             )
         change = ChangePage(events=[event], next_cursor=json.dumps(state, separators=(",", ":")))
         return repo.accept_page(self.prefix + page_id, previous, change)
@@ -265,16 +272,19 @@ class ConfluenceSource:
             key = spaces.get(space, "")
             page = None
             acl_tokens = None
+            attachments = []
             if key:
                 # 只拉取授权范围内变更页的正文，再确认读取期间没有跨空间移动或下线。
                 page = self._detail(session, page_id, body=True)
                 if page is None or page["status"] != "current" or self._space(page) != space:
                     continue
                 acl_tokens = self._page_acl(page, key, permissions)
+                if self.attachments_enabled:
+                    attachments = list_page_attachments(self, session, page_id)
                 old = json.loads(previous) if previous else {}
-                if self._unchanged(old, key, _version(page), self._policy(acl_tokens)):
+                if self._unchanged(old, key, _version(page), self._policy(acl_tokens), attachments):
                     return
-            if self._save(repo, page_id, previous, key, page, acl_tokens) is not None:
+            if self._save(repo, page_id, previous, key, page, acl_tokens, attachments) is not None:
                 return
         raise ConfluenceError("页面或游标持续变化，保留通知待重试")
 
@@ -313,15 +323,16 @@ class ConfluenceSource:
                     seen.add(page_id)
                     cursor = previous.get(page_id, "")
                     old = json.loads(cursor) if cursor else {}
-                    if self.acl_mode == "fixed" and self._unchanged(old, key, _version(summary)):
+                    if not self.attachments_enabled and self.acl_mode == "fixed" and self._unchanged(old, key, _version(summary)):
                         continue
                     page = self._detail(session, page_id, body=True)
                     if page is None or page["status"] != "current" or self._space(page) != space:
                         continue  # 列表与详情之间发生移动或删除，下轮重新判断。
                     acl_tokens = self._page_acl(page, key, permissions)
-                    if self._unchanged(old, key, _version(page), self._policy(acl_tokens)):
+                    attachments = list_page_attachments(self, session, page_id) if self.attachments_enabled else []
+                    if self._unchanged(old, key, _version(page), self._policy(acl_tokens), attachments):
                         continue
-                    count += self._save(repository, page_id, cursor, key, page, acl_tokens) or 0
+                    count += self._save(repository, page_id, cursor, key, page, acl_tokens, attachments) or 0
 
             # 所有空间都完整枚举后才处理缺失页。再按 ID 查询，避免分页漂移导致误删。
             for page_id in previous.keys() - seen:

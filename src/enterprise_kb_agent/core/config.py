@@ -168,6 +168,7 @@ class GovServiceAgentSettings(BaseSettings):
     confluence_edition: Literal["cloud", "data_center"] = Field(default="cloud", alias="GOV_SERVICE_AGENT_CONFLUENCE_EDITION")
     confluence_cloud_id: str = Field(default="", alias="GOV_SERVICE_AGENT_CONFLUENCE_CLOUD_ID")
     confluence_space_keys: str = Field(default="", alias="GOV_SERVICE_AGENT_CONFLUENCE_SPACE_KEYS")
+    confluence_attachments_enabled: bool = Field(default=True, alias="GOV_SERVICE_AGENT_CONFLUENCE_ATTACHMENTS_ENABLED")
     confluence_email: str = Field(default="", alias="GOV_SERVICE_AGENT_CONFLUENCE_EMAIL")
     confluence_token: str = Field(default="", repr=False, alias="GOV_SERVICE_AGENT_CONFLUENCE_TOKEN")
     confluence_acl_tokens: str = Field(default="", alias="GOV_SERVICE_AGENT_CONFLUENCE_ACL_TOKENS")

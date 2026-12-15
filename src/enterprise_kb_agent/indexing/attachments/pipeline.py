@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -20,6 +20,7 @@ from enterprise_kb_agent.indexing.attachments.parser import parse_markdown_attac
 from enterprise_kb_agent.indexing.document_parsing.factory import build_document_parser, is_image_document, native_first_parser_order
 from enterprise_kb_agent.indexing.documents import HttpOcrClient, HttpVisionSummaryClient
 from enterprise_kb_agent.observability.langfuse import observation, record_error, safe_value
+from enterprise_kb_agent.indexing.sync.confluence_attachments import MANIFEST_KEY, ConfluenceAttachmentDownloader
 
 
 @dataclass(frozen=True)
@@ -44,9 +45,15 @@ def build_attachment_chunks_for_document(
 ) -> AttachmentIndexingResult:
     """解析、下载并抽取 Markdown 文档中的官方附件。"""
     stage_callback = stage_callback or (lambda *args, **kwargs: None)
+    confluence = MANIFEST_KEY in metadata
+    if confluence and metadata[MANIFEST_KEY] and not (
+        settings.attachment_indexing_enabled and settings.confluence_attachments_enabled
+    ):
+        raise AttachmentDownloadError("Confluence 附件同步配置已变化，请等待新快照后重试")
     if not settings.attachment_indexing_enabled:
         return AttachmentIndexingResult(chunk_specs=[], total_count=0, success_count=0, failed_count=0, skipped_count=0)
-    refs = parse_markdown_attachments(content, document_id=document_id)
+    confluence_downloader = ConfluenceAttachmentDownloader(settings, metadata, document_id) if confluence else None
+    refs = confluence_downloader.refs if confluence_downloader else parse_markdown_attachments(content, document_id=document_id)
     if not refs:
         return AttachmentIndexingResult(chunk_specs=[], total_count=0, success_count=0, failed_count=0, skipped_count=0)
     max_count = max(0, int(settings.attachment_max_per_document))
@@ -58,7 +65,7 @@ def build_attachment_chunks_for_document(
         "Document attachments discovered",
         {"attachment_count": len(refs), "selected_count": len(selected_refs), "skipped_count": skipped_count},
     )
-    downloader = AttachmentDownloader(
+    downloader = confluence_downloader or AttachmentDownloader(
         AttachmentDownloadSettings(
             cache_dir=Path(settings.attachment_cache_dir),
             timeout_seconds=float(settings.attachment_download_timeout_seconds),
@@ -148,13 +155,21 @@ def build_attachment_chunks_for_document(
                     pdf_ocr_fallback_enabled=bool(settings.attachment_pdf_ocr_fallback_enabled),
                     pdf_ocr_max_pages=int(settings.attachment_pdf_ocr_max_pages),
                     pdf_ocr_dpi=int(settings.attachment_pdf_ocr_dpi),
-                    asset_dir=Path(settings.attachment_asset_dir),
+                    # Confluence 附件沿用页面 ACL；不向当前公开的图片路由导出附件图片。
+                    asset_dir=None if confluence else Path(settings.attachment_asset_dir),
                     document_parser=(
                         image_parser
                         if is_image_document(ref.name, downloaded.content_type)
                         else general_parser
                     ),
                 )
+                if confluence_downloader:
+                    attachment = confluence_downloader.attachments[ref.index]
+                    extracted = replace(extracted, metadata={
+                        **extracted.metadata,
+                        "confluence_attachment_id": attachment.id,
+                        "confluence_attachment_version": attachment.version,
+                    })
                 extract_span.update(
                     output={
                         "status": extracted.status,
@@ -195,6 +210,9 @@ def build_attachment_chunks_for_document(
         }
         span.update(output=safe_value(output))
         stage_callback("attachments", 34, "Document attachments extracted", output)
+        if confluence and failed_count:
+            # 整页快照必须完整发布；异常交给原有持久队列重试，保留上次完整索引。
+            raise AttachmentDownloadError(f"Confluence 附件处理失败（{failed_count} 个），保留原索引并等待重试")
     return AttachmentIndexingResult(
         chunk_specs=chunk_specs,
         total_count=len(refs),

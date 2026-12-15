@@ -241,7 +241,22 @@ Data Center 将每个用户的 `confluence_account_id` 换成 `confluence_user_k
 
 **运行条件** 按快速开始安装依赖和启动 PostgreSQL、RocketMQ。已有主库需应用 `018_knowledge_sync.sql`，连接器复用其中的游标和任务表。配置完成后运行 `./restart-app.bat worker`，已运行的 Worker 需要重启。`--poll-once` 对所有已配置的源各拉取一轮，只写入任务和游标。
 
-**更新与删除** 每轮分页读取空间的页面列表，按站点和页面 ID 识别文档。`fixed` 模式只对新增、版本变化、跨空间移动、恢复或固定 ACL 变化的页面读取正文；`inherit` 模式每轮读取详情和权限，只在页面版本、空间或有效 ACL 变化时提交索引任务。同步保留标题、正文文本、表格文字、来源链接和原始页面版本，不下载附件、不执行宏。页面事件和游标在同一事务内提交。连接器维护独立递增的同步版本，允许同一页面以原版本恢复。
+**更新与删除** 每轮分页读取空间的页面列表，按站点和页面 ID 识别文档。默认还会读取页面详情并完整枚举 PDF、DOCX、DOC 附件。`inherit` 模式每轮重新计算页面权限；页面版本、空间、有效 ACL 或附件清单变化时才提交索引任务。同步保留标题、正文文本、表格文字、来源链接和原始页面版本，不执行宏。页面事件和游标在同一事务内提交。连接器维护独立递增的同步版本，允许同一页面以原版本恢复，也允许页面正文版本不变时更新附件。
+
+**PDF / Word 附件** Cloud 和 Data Center 均支持。附件作为所属页面的派生分块参与检索，保留文件名、附件 ID、附件版本和来源链接，沿用页面的固定或继承 ACL。不是单独的知识库文档；附件移除、改名、版本更新会重建该页分块，页面下线或删除会连同其附件分块一起移除。已有页面会在升级后的下一轮成功同步中补入附件。默认每 5 分钟轮询一次，生效时间还包括排队和解析耗时。
+
+```dotenv
+GOV_SERVICE_AGENT_CONFLUENCE_ATTACHMENTS_ENABLED=true
+GOV_SERVICE_AGENT_ATTACHMENT_INDEXING_ENABLED=true
+GOV_SERVICE_AGENT_ATTACHMENT_MAX_PER_DOCUMENT=30
+GOV_SERVICE_AGENT_ATTACHMENT_MAX_BYTES=20971520
+```
+
+- Cloud 令牌需要 `read:attachment:confluence` 权限；Data Center 的 PAT 账号需能读取相应页面及附件。下载凭据仅从 Worker 配置读取，不写入任务、文档或前端。Cloud 下载经签名 CDN 重定向时，不转发 Confluence 认证头或 Cookie。
+- PDF、DOCX 复用已配置的文档解析器；扫描 PDF 的识别效果和范围取决于 MinerU/OCR 配置及现有页数限制。旧版 `.doc` 需要 Worker 安装 LibreOffice，并可通过 `GOV_SERVICE_AGENT_LEGACY_DOC_CONVERTER_COMMAND` 指定命令。当前只同步这三种附件类型，不下载外部链接或执行预览宏。
+- 每页默认最多 30 个受支持附件，每个最大 20 MiB。完整附件清单参与变更检测；超过数量限制或枚举失败时不推进游标，避免把未读取到的附件误判为删除。下载或解析失败时整页索引任务失败并按原有队列策略重试，保留上次完整内容，失败详情可在索引任务中查看。Worker 收到 ACL 变化后会先收回旧索引中的失效权限，再处理附件；失败期间只保留新旧 ACL 的保守交集，不向新增读者开放旧内容。新的完整 ACL 在索引成功后生效。
+- 附件在 Worker 中按快照版本回查后下载；版本变更会拒绝旧快照，等待后续轮询提交的新任务。附件二进制不长期缓存，也不向当前公开图片接口导出附件内图片；检索支持解析得到的文本与表格，引用指回 Confluence 的附件地址。
+- 将 `CONFLUENCE_ATTACHMENTS_ENABLED` 设为 `false` 后，下一轮成功同步会移除该页已有附件分块，保留页面正文。API 与 Worker 的附件开关应保持一致。关闭整个连接器仍沿用下文的原有保留策略。
 
 只有所有配置空间均完成枚举后，才会按 ID 再查缺失页面。页面返回 404（也可能因服务账号失去可见权限）、不再处于当前发布状态或已移出所选空间时，会提交知识库删除任务。网络异常、鉴权失败或分页中断不会按缺失批量删除。停用连接器或从配置中移除整个空间会停止跟踪，已导入的文档仍保留，收回访问权限时需另行下线这些文档。
 
@@ -263,7 +278,7 @@ GOV_SERVICE_AGENT_CONFLUENCE_CONNECT_CLIENT_KEY=
 | Cloud Connect | 使用已安装应用的 `sharedSecret` 和 `clientKey` 分别填写 `WEBHOOK_SECRET`、`CONNECT_CLIENT_KEY`。在描述符中把页面事件的 `url` 设为上述完整相对路径，保留请求体。接收端校验 `Authorization: JWT …` 的 HS256 签名、签发方、时间和请求路径哈希（qsh）。此模式不接受 HMAC。应用安装和密钥轮换由部署方管理。 |
 | Cloud Forge | 由 Forge 触发器将原始事件对象序列化为 JSON，使用独立的 `WEBHOOK_SECRET` 对实际发送的字节计算 HMAC-SHA256，设置 `X-Hub-Signature: sha256=<小写十六进制摘要>`。`CONNECT_CLIENT_KEY` 留空。支持 Forge 事件格式，未实现 Forge Remote 的 FIT 验证。 |
 
-按站点支持的事件订阅 `page_created`、`page_updated`、`page_moved`、`page_trashed`、`page_removed`、`page_restored`、`page_archived`、`page_unarchived` 等。接收端支持 `X-Event-Key`、`event`、`webhookEvent` 和 `eventType`。Connect 也可只带 `page` 对象。以下为两种请求体的精简示例。
+按站点支持的事件订阅 `page_created`、`page_updated`、`page_moved`、`page_trashed`、`page_removed`、`page_restored`、`page_archived`、`page_unarchived` 等，也可订阅 `attachment_created`、`attachment_updated`、`attachment_removed`、`attachment_trashed`、`attachment_restored` 等附件事件。接收端支持 `X-Event-Key`、`event`、`webhookEvent` 和 `eventType`。Connect 也可只带 `page` 对象。附件事件只有明确携带所属页面（`page.id`、类型为 `page` 的 `attachment.container`，或 `containerType=page` 的 `content.containerId`）才会触发该页回查；未携带父页面的附件通知被忽略，由轮询补齐。通知中的附件链接、版本和正文不用于下载或写入。以下为两种请求体的精简示例。
 
 ```json
 {"event":"page_updated","page":{"id":12345,"spaceKey":"ENG","version":8}}
@@ -273,7 +288,7 @@ GOV_SERVICE_AGENT_CONFLUENCE_CONNECT_CLIENT_KEY=
 {"eventType":"avi:confluence:restored:page","content":{"type":"page","id":"12345"}}
 ```
 
-- `202` 返回 `notice_id` 和 `page_id`，表示通知已写入 `declaration_qa.confluence_webhook_inbox`。该序号仅用于标识通知，索引任务在回查后按需创建。签名通过的非页面事件返回 `204`。格式或页面 ID 错误返回 `400`，签名错误返回 `401`，请求体超过 1 MiB 返回 `413`，未开启返回 `404`，配置或入库不可用返回 `503`。
+- `202` 返回 `notice_id` 和 `page_id`，表示通知已写入 `declaration_qa.confluence_webhook_inbox`。该序号仅用于标识通知，索引任务在回查后按需创建。签名通过但无需处理的事件返回 `204`。格式或页面 ID 错误返回 `400`，签名错误返回 `401`，请求体超过 1 MiB 返回 `413`，未开启返回 `404`，配置或入库不可用返回 `503`。
 - 同站点同页面的待处理通知合并。常驻 Worker 空闲时每秒检查一次，按页面 ID 向配置的站点读取当前状态。通知中的链接、正文、版本、空间和 ACL 均不用于写入。只有已同步且仍在跟踪范围内的页面才可能下线，迟到的删除通知会重新确认页面是否已恢复。`fixed` 使用统一 ACL，`inherit` 回查该页当前有效阅读权限；支持站点发出的页面权限更新通知，未覆盖的权限变化由轮询补齐。
 - 回查失败或 Worker 退出时，未确认的通知可在 5 分钟租约到期后再次领取。回查期间收到的新通知保留独立序号。轮询和推送共用页面游标、递增版本和 Outbox，避免对同一快照重复建任务。`--poll-once` 只执行轮询。
 
